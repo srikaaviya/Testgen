@@ -8,7 +8,7 @@ import httpx
 from dotenv import load_dotenv
 
 DEFAULT_MODELS = {
-    "groq": "llama-3.3-70b-versatile",
+    "groq": "openai/gpt-oss-120b",
     "gemini": "gemini-2.5-flash",
     "openai": "gpt-4o-mini",
     "ollama": "qwen2.5-coder:7b",
@@ -77,9 +77,11 @@ class GroqProvider(BaseLLMProvider):
         self.model = model
         self.temperature = temperature
         self._client = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
 
     def _get_client(self):
-        if self._client is None:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client_loop is not loop:
             load_dotenv()
             key = self._api_key or os.getenv("GROQ_API_KEY")
             if not key:
@@ -89,6 +91,7 @@ class GroqProvider(BaseLLMProvider):
             from groq import AsyncGroq
 
             self._client = AsyncGroq(api_key=key)
+            self._client_loop = loop
         return self._client
 
     async def complete(self, prompt: str, system: str = "") -> str:

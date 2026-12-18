@@ -192,8 +192,9 @@ def run_for_file(
     typer.echo(f"  Found {len(fns)} function(s): {[f.name for f in fns]}")
 
     llm = provider or create_provider("groq")
-    test_content = asyncio.run(
-        generate_all_tests(
+
+    async def _execute_pipeline() -> VerifiedSuite | None:
+        test_content = await generate_all_tests(
             functions=fns,
             filepath=filepath,
             file_type=profile.primary_type,
@@ -201,18 +202,16 @@ def run_for_file(
             profile=profile,
             context=context,
         )
-    )
 
-    output_path = write_tests(filepath, test_content, output_dir, append=append)
-    typer.echo(f"  Tests written to: {output_path}")
+        output_path = write_tests(filepath, test_content, output_dir, append=append)
+        typer.echo(f"  Tests written to: {output_path}")
 
-    if not verify:
-        return None
+        if not verify:
+            return None
 
-    typer.echo("  Verifying with pytest & branch coverage...")
-    final_path = resolve_test_output_path(filepath, output_dir)
-    suite = asyncio.run(
-        verify_and_heal(
+        typer.echo("  Verifying with pytest & branch coverage...")
+        final_path = resolve_test_output_path(filepath, output_dir)
+        return await verify_and_heal(
             test_content=final_path.read_text(encoding="utf-8"),
             source_filepath=filepath,
             output_test_path=str(final_path),
@@ -221,7 +220,10 @@ def run_for_file(
             max_retries=max_retries,
             enable_branch_pass=branch_cov,
         )
-    )
+
+    suite = asyncio.run(_execute_pipeline())
+    if suite is None:
+        return None
 
     res = suite.result
     typer.echo(

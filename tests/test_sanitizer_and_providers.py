@@ -84,8 +84,10 @@ def test_providers_are_lazy_and_factory_validates(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_groq_provider_raises_clear_error_only_when_called(monkeypatch):
+async def test_groq_provider_raises_clear_error_only_when_called(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setattr("pytestgen_ai.providers.load_dotenv", lambda *a, **kw: False)
     provider = GroqProvider(api_key=None)
     with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
         await provider.complete("hello")
