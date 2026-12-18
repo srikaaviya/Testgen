@@ -1,14 +1,18 @@
 # pytestgen-ai
 
-Auto-generate pytest tests for Python functions using Groq AI.
-
-## What it does
-
-`pytestgen-ai` reads your Python files, extracts all public functions using AST parsing, sends each function to Groq AI in parallel, and writes a complete `test_<filename>.py` file with pytest test cases — including a coverage report.
+Auto-generate, verify, and self-heal `pytest` suites with **branch coverage** for Python codebases.
 
 ```
-your code → AST parsing → Groq AI (parallel) → test file → coverage report
+your code → AST & framework analysis → LLM (parallel) → AST sanitize → pytest + branch cov → self-heal → verified tests
 ```
+
+## What's New in v0.2 / v2 Core Engine
+
+- **Closed-loop verification & self-healing (`--verify`)** — runs `pytest` automatically, classifies failures into **test bugs** (repaired up to 2x) vs. **potential source bugs** (flagged to you instead of silenced).
+- **Branch coverage + coverage-guided pass (`--branch-cov`)** — runs `pytest --cov-branch`, parses missing lines and branches, and generates targeted tests for uncovered branches.
+- **Production Python support** — understands `async def`, `@staticmethod`, `@classmethod`, `@property`, `@dataclass`, Pydantic `BaseModel`, FastAPI (`TestClient`), Flask, `httpx`/`requests`, `datetime`, env vars, and nested packages (`src/app/service.py`).
+- **Incremental & diff-aware (`--append`, `--diff`)** — appends new tests without overwriting hand-written tests, and targets only functions changed in `git diff`.
+- **Multi-provider LLMs (`--provider`)** — supports **Groq** (default), **Gemini**, **OpenAI**, and local **Ollama** (100% private, zero cost) with concurrency limiting and retry backoff.
 
 ## Installation
 
@@ -16,136 +20,66 @@ your code → AST parsing → Groq AI (parallel) → test file → coverage repo
 pip install pytestgen-ai
 ```
 
-Set your Groq API key (get one free at [console.groq.com](https://console.groq.com)):
+Set an API key (or use local Ollama with no key):
 
 ```bash
-export GROQ_API_KEY=your_key_here
-```
-
-Or create a `.env` file in your project:
-
-```
-GROQ_API_KEY=your_key_here
+export GROQ_API_KEY=your_key_here       # default provider
+# export GEMINI_API_KEY=your_key_here   # --provider gemini
+# export OPENAI_API_KEY=your_key_here   # --provider openai
 ```
 
 ## Usage
 
-**Single file:**
-```bash
-pytestgen-ai auth.py
-```
+Both `pytestgen-ai` and `testgen` CLI commands are available:
 
-**Entire folder:**
 ```bash
-pytestgen-ai --folder src/
-```
+# Single file (generates, verifies, self-heals, and reports branch coverage)
+pytestgen-ai src/app/pricing.py
 
-**Custom output directory:**
-```bash
-pytestgen-ai auth.py --output tests/
+# Entire folder (automatically skips test_*.py, conftest.py, __init__.py, .venv/)
 pytestgen-ai --folder src/ --output tests/
+
+# Only test functions changed in git diff and append to existing test files
+pytestgen-ai --diff --append
+
+# Use Gemini, OpenAI, or local Ollama
+pytestgen-ai auth.py --provider gemini
+pytestgen-ai auth.py --provider ollama --model qwen2.5-coder:7b
+
+# Generate without running pytest verification
+pytestgen-ai auth.py --no-verify
 ```
 
-## Example
-
-Given `auth.py`:
-```python
-def login(username, password):
-    if not username or not password:
-        raise ValueError("Username and password required")
-    if username == "admin" and password == "secret":
-        return True
-    return False
-```
-
-Running:
-```bash
-pytestgen-ai auth.py
-```
-
-Output:
-```
-Processing: auth.py
-  Found 2 function(s): ['login', 'is_strong_password']
-  Tests written to: test_auth.py
-  Running coverage...
-
-  Name      Stmts   Miss  Cover   Missing
-  ----------------------------------------
-  auth.py      14      0   100%
-  ----------------------------------------
-  ✅ All tests passed.
-```
-
-Generated `test_auth.py`:
-```python
-import pytest
-from auth import login
-
-def test_normal_case_login():
-    assert login("admin", "secret") == True
-
-def test_empty_username_login():
-    with pytest.raises(ValueError):
-        login("", "secret")
-
-def test_invalid_credentials_login():
-    assert login("user", "wrong") == False
-```
-
-## How it works
-
-1. **AST parsing** — uses Python's built-in `ast` module to extract every public function and class from your file
-2. **External call detection** — automatically detects DB calls, requests, and other external dependencies that need mocking
-3. **File type detection** — detects if the file uses DB, Selenium, or requests
-4. **Groq AI (parallel)** — sends all functions to Groq simultaneously using async, so large files generate faster
-5. **Test file** — writes a complete `test_<filename>.py` ready to run with pytest
-6. **Coverage** — automatically runs `pytest --cov` and displays the report
-
-## Supported file types
+## Supported File Types
 
 | File type | Support |
 |---|---|
-| Pure functions | ✅ Full support |
-| Input validation | ✅ Full support |
-| Class methods | ✅ Supported — class is imported, methods called via instance |
-| Database (psycopg2, SQLAlchemy) | ⚠️ Partial — external calls mocked automatically |
-| requests / httpx | ⚠️ Partial — external calls mocked automatically |
-| Selenium | ❌ Skipped — browser automation not supported |
+| Pure functions & business logic classes (DI, `@dataclass`) | Full support |
+| Pydantic models, parsers & validators | Full support |
+| Async functions (`async def` / `pytest-asyncio`) | Full support |
+| FastAPI & Flask routes (`TestClient`) | Full support |
+| HTTP wrappers (`httpx`, `requests`) | Supported (`respx` / `monkeypatch`) |
+| Database modules (`psycopg2`, SQLAlchemy, `sqlite3`) | Supported (mocked boundaries / SQLite) |
+| Selenium / Playwright browser automation | Skipped |
 
 ## REST API
 
-`pytestgen-ai` also ships with a FastAPI endpoint. Install with the optional API dependencies:
+Install optional API dependencies:
 
 ```bash
-pip install pytestgen-ai[api]
+pip install "pytestgen-ai[api]"
+uvicorn pytestgen_ai.api:app --reload
 ```
 
-Then run:
+Upload a `.py` file to `POST /generate` (optionally with `?verify=true&branch_cov=true` and `X-LLM-API-Key` header). Interactive docs at `http://127.0.0.1:8000/docs`.
+
+## Development & Tests
 
 ```bash
-uvicorn api:app --reload
+pip install -e ".[api,dev]"
+ruff check pytestgen_ai tests
+pytest tests/ -v --cov=pytestgen_ai --cov-branch --cov-report=term-missing
 ```
-
-Upload a `.py` file via `POST /generate` and get the generated test content back as JSON.
-
-Interactive docs available at `http://127.0.0.1:8000/docs`.
-
-## Tech stack
-
-- [Typer](https://typer.tiangolo.com/) — CLI
-- [Groq API](https://console.groq.com/) — AI test generation (llama-3.3-70b-versatile)
-- [Python AST](https://docs.python.org/3/library/ast.html) — function extraction and external call detection
-- [pytest-cov](https://pytest-cov.readthedocs.io/) — coverage reports
-- [FastAPI](https://fastapi.tiangolo.com/) — REST API
-
-## Limitations
-
-- Works best with **pure utility functions and business logic**
-- **Algorithm-heavy code** (linked lists, trees, monotonic stacks) may have incorrect expected values in assertions — the AI traces complex pointer logic imperfectly
-- **Duplicate return values** across functions in the same file may cause test confusion
-- Generated tests should always be **reviewed before committing to production**
-- Requires a Groq API key (free tier available)
 
 ## License
 

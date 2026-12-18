@@ -4,20 +4,41 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pytestgen-ai"
-version = "0.1.0"
-description = "Auto-generate pytest tests for Python functions using Groq AI"
+version = "0.2.0"
+description = "Auto-generate, verify, and self-heal pytest suites with branch coverage using LLMs"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "typer",
     "groq",
+    "httpx",
     "python-dotenv",
     "pytest",
     "pytest-cov",
+    "pytest-asyncio",
 ]
 
 [project.optional-dependencies]
 api = [
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
+]
+providers = [
+    "google-genai",
+    "openai",
+]
+prod-test = [
+    "respx",
+    "responses",
+    "freezegun",
+    "pydantic",
+    "fastapi",
+]
+dev = [
+    "ruff",
+    "respx",
+    "freezegun",
     "fastapi",
     "uvicorn",
     "python-multipart",
@@ -28,7 +49,17 @@ name = "SriKaaviya"
 email = "srikaaviya.rceg@gmail.com"
 
 [project.scripts]
+pytestgen-ai = "pytestgen_ai.cli:app"
 testgen = "pytestgen_ai.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["pytestgen_ai"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

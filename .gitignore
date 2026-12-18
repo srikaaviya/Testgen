@@ -1,8 +1,12 @@
 .env
 .venv/
+.idea/
+.DS_Store
 __pycache__/
 *.pyc
 dist/
 *.egg-info/
 .coverage
 .coverage.*
+.pytest_cache/
+.ruff_cache/

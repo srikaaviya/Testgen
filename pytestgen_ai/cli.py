@@ -1,72 +1,248 @@
-import typer
+from __future__ import annotations
+
 import asyncio
 from pathlib import Path
-from pytestgen_ai.extractor import extract_functions
+
+import typer
+
+from pytestgen_ai.detector import analyze_file
+from pytestgen_ai.diff_utils import filter_functions_by_changed_lines, get_git_changed_lines
+from pytestgen_ai.extractor import FunctionInfo, extract_module_context
 from pytestgen_ai.generator import generate_all_tests
-from pytestgen_ai.writer import write_tests
-from pytestgen_ai.detector import detect_file_type
-from pytestgen_ai.coverage_run import run_coverage
+from pytestgen_ai.providers import LLMProvider, create_provider
+from pytestgen_ai.verifier import VerifiedSuite, verify_and_heal
+from pytestgen_ai.writer import resolve_test_output_path, write_tests
 
 SKIP_TYPES = {"selenium"}
 
-app = typer.Typer()
+EXCLUDED_DIRS = {
+    ".venv",
+    "venv",
+    "env",
+    ".git",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    ".tox",
+    "node_modules",
+    "dist",
+    "build",
+    "migrations",
+}
+
+EXCLUDED_FILENAMES = {
+    "__init__.py",
+    "conftest.py",
+    "setup.py",
+}
+
+app = typer.Typer(
+    help="Auto-generate, verify, and self-heal pytest suites with branch coverage."
+)
+
+
+def is_candidate_source_file(path: Path) -> bool:
+    """Return True if ``path`` is a source Python file that should receive generated tests."""
+    if path.suffix != ".py":
+        return False
+    if path.name in EXCLUDED_FILENAMES:
+        return False
+    if path.name.startswith("test_") or path.name.endswith("_test.py"):
+        return False
+    return not any(part in EXCLUDED_DIRS or part.endswith(".egg-info") for part in path.parts)
+
+
+def discover_python_files(folder_path: Path) -> list[Path]:
+    """Recursively find source Python files in ``folder_path``, excluding tests and venvs."""
+    return sorted(p for p in folder_path.rglob("*.py") if is_candidate_source_file(p))
+
 
 @app.command()
 def main(
-    file: str = typer.Argument(None, help="Path to a single Python file"),
-    folder: str = typer.Option(None, "--folder", "-d", help="Path to a folder of Python files"),
-    output: str = typer.Option(None, "--output", "-o", help="Directory to save generated test files"),
-):
-# typer.option --> we need to definitely mention --folder to folder
-# typer.argument --> either mention file name or --file filename, if both file and folder were Arguments,
-# Typer wouldn't know which is which. thats why folder is optional
-
-    if not file and not folder:
-        typer.echo("Error: provide a file path or --folder")
+    file: str | None = typer.Argument(None, help="Path to a single Python file"),
+    folder: str | None = typer.Option(None, "--folder", "-d", help="Path to a folder of Python files"),
+    output: str | None = typer.Option(None, "--output", "-o", help="Directory to save generated test files"),
+    verify: bool = typer.Option(
+        True,
+        "--verify/--no-verify",
+        help="Run pytest, measure coverage, and self-heal test bugs",
+    ),
+    branch_cov: bool = typer.Option(
+        True,
+        "--branch-cov/--no-branch-cov",
+        help="Enable branch coverage and 1 targeted coverage-guided pass",
+    ),
+    append: bool = typer.Option(
+        False,
+        "--append",
+        help="Append new tests to existing test file instead of overwriting",
+    ),
+    diff: bool = typer.Option(
+        False,
+        "--diff",
+        help="Generate tests only for functions modified in git diff",
+    ),
+    staged: bool = typer.Option(
+        False,
+        "--staged",
+        help="With --diff, inspect staged changes instead of HEAD",
+    ),
+    provider: str = typer.Option(
+        "groq",
+        "--provider",
+        "-p",
+        help="LLM provider: groq, gemini, openai, ollama",
+    ),
+    model: str | None = typer.Option(
+        None,
+        "--model",
+        "-m",
+        help="Override default model for the chosen provider",
+    ),
+    max_retries: int = typer.Option(
+        2,
+        "--max-retries",
+        min=0,
+        max=5,
+        help="Maximum self-healing retry attempts for failing tests",
+    ),
+) -> None:
+    if not file and not folder and not diff:
+        typer.echo("Error: provide a file path, --folder, or --diff")
         raise typer.Exit(code=1)
 
-    if file:
-        run_for_file(file, output)
+    try:
+        llm = create_provider(provider_name=provider, model=model)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}")
+        raise typer.Exit(code=1)
 
-    if folder:
-        folder_path = Path(folder)
-        py_files = list(folder_path.rglob("*.py")) #recursive glob
-
-        if not py_files:
-            typer.echo(f"No Python files found in {folder}")
+    changed_map: dict[Path, set[int]] | None = None
+    if diff:
+        try:
+            repo_dir = str(Path(file).parent) if file else (folder or ".")
+            changed_map = get_git_changed_lines(repo_dir=repo_dir, staged=staged)
+        except RuntimeError as exc:
+            typer.echo(f"Error: {exc}")
             raise typer.Exit(code=1)
 
-        for py_file in py_files:
-            run_for_file(str(py_file), output)
+    targets: list[Path] = []
+    if file:
+        targets.append(Path(file))
+    elif folder:
+        folder_path = Path(folder)
+        targets = discover_python_files(folder_path)
+        if not targets:
+            typer.echo(f"No source Python files found in {folder}")
+            raise typer.Exit(code=1)
+    elif changed_map is not None:
+        targets = sorted(p for p in changed_map if p.exists() and is_candidate_source_file(p))
+        if not targets:
+            typer.echo("No modified source Python files found in git diff.")
+            return
+
+    for target in targets:
+        changed_lines = changed_map.get(target.resolve()) if changed_map is not None else None
+        run_for_file(
+            filepath=str(target),
+            output_dir=output,
+            verify=verify,
+            branch_cov=branch_cov,
+            append=append,
+            provider=llm,
+            changed_lines=changed_lines,
+            max_retries=max_retries,
+        )
 
 
-def run_for_file(filepath: str, output_dir: str = None):
+def run_for_file(
+    filepath: str,
+    output_dir: str | None = None,
+    verify: bool = True,
+    branch_cov: bool = True,
+    append: bool = False,
+    provider: LLMProvider | None = None,
+    changed_lines: set[int] | None = None,
+    max_retries: int = 2,
+) -> VerifiedSuite | None:
     typer.echo(f"Processing: {filepath}")
 
-    file_type = detect_file_type(filepath)
+    profile = analyze_file(filepath)
+    if profile.primary_type in SKIP_TYPES:
+        typer.echo(f"  Skipping — {profile.primary_type} files are not supported.")
+        return None
 
-    if file_type in SKIP_TYPES:
-        typer.echo(f"  Skipping — {file_type} files are not supported.")
-        return
+    if profile.primary_type in {"db", "requests", "fastapi", "flask"}:
+        typer.echo(f"  Detected: {profile.primary_type} (frameworks: {sorted(profile.frameworks)})")
 
-    if file_type in {"db", "requests"}:
-        typer.echo(f"  Warning — {file_type} file detected. External calls will be mocked automatically.")
+    context = extract_module_context(filepath)
+    fns: list[FunctionInfo] = context.functions
 
-    fns = extract_functions(filepath)
+    if changed_lines is not None:
+        fns = filter_functions_by_changed_lines(fns, changed_lines)
+        if not fns:
+            typer.echo("  No public functions modified in git diff.")
+            return None
 
     if not fns:
-        typer.echo(f"  No public functions found.")
-        return
+        typer.echo("  No public functions found.")
+        return None
 
     typer.echo(f"  Found {len(fns)} function(s): {[f.name for f in fns]}")
 
-    test_content = asyncio.run(generate_all_tests(fns, filepath, file_type))
-    output_path = write_tests(filepath, test_content, output_dir)
+    llm = provider or create_provider("groq")
+    test_content = asyncio.run(
+        generate_all_tests(
+            functions=fns,
+            filepath=filepath,
+            file_type=profile.primary_type,
+            provider=llm,
+            profile=profile,
+            context=context,
+        )
+    )
 
+    output_path = write_tests(filepath, test_content, output_dir, append=append)
     typer.echo(f"  Tests written to: {output_path}")
 
-    typer.echo(f"  Running coverage...")
-    run_coverage(output_path, filepath)
+    if not verify:
+        return None
+
+    typer.echo("  Verifying with pytest & branch coverage...")
+    final_path = resolve_test_output_path(filepath, output_dir)
+    suite = asyncio.run(
+        verify_and_heal(
+            test_content=final_path.read_text(encoding="utf-8"),
+            source_filepath=filepath,
+            output_test_path=str(final_path),
+            provider=llm,
+            context=context,
+            max_retries=max_retries,
+            enable_branch_pass=branch_cov,
+        )
+    )
+
+    res = suite.result
+    typer.echo(
+        f"  Results: {res.passed} passed, {res.failed} failed, {res.errors} error(s) "
+        f"(self-heal retries: {suite.retries_used})"
+    )
+    if res.coverage:
+        cov = res.coverage
+        typer.echo(
+            f"  Coverage: {cov.line_percent:.1f}% line ({cov.covered_lines}/{cov.total_lines}), "
+            f"{cov.branch_percent:.1f}% branch ({cov.covered_branches}/{cov.total_branches})"
+        )
+        if cov.missing_lines:
+            typer.echo(f"  Missing lines: {cov.missing_lines}")
+
+    if suite.caught_bugs:
+        typer.echo(f"  Potential source bug(s) caught ({len(suite.caught_bugs)}):")
+        for bug in suite.caught_bugs:
+            typer.echo(f"    - {bug.test_name}: {bug.error_type} — {bug.message}")
+
+    return suite
 
 
 if __name__ == "__main__":
