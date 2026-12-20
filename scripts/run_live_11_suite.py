@@ -103,6 +103,34 @@ FILE_CASES: list[tuple[str, Path, list[tuple[int, str]]]] = [
             (10, "Time, Env Vars & Filesystem (tmp_path, setenv, UTC)"),
         ],
     ),
+    (
+        "payment_worker",
+        SAMPLES_PROD / "payment_worker.py",
+        [
+            (12, "Idempotency & Retry Backoff Worker"),
+        ],
+    ),
+    (
+        "order_state_machine",
+        SAMPLES_PROD / "order_state_machine.py",
+        [
+            (13, "State Machine / Order Lifecycle Transitions"),
+        ],
+    ),
+    (
+        "etl_pipeline",
+        SAMPLES_PROD / "etl_pipeline.py",
+        [
+            (14, "Data / ETL CSV Parser & Record Cleaner"),
+        ],
+    ),
+    (
+        "rate_limiter",
+        SAMPLES_PROD / "rate_limiter.py",
+        [
+            (15, "Rate Limiter, Feature Flags & Cache Fallback"),
+        ],
+    ),
 ]
 
 
@@ -244,11 +272,18 @@ def run_diff_and_append_live_case(
         )
 
 
-def run_all(provider_name: str, model: str | None, output_root: Path) -> list[CategoryRunResult]:
+def run_all(
+    provider_name: str,
+    model: str | None,
+    output_root: Path,
+    only_slugs: set[str] | None = None,
+) -> list[CategoryRunResult]:
     output_root.mkdir(parents=True, exist_ok=True)
     results: list[CategoryRunResult] = []
 
     for slug, sample_path, categories in FILE_CASES:
+        if only_slugs and slug not in only_slugs:
+            continue
         print(f"\n{'=' * 72}")
         print(f"LIVE TEST [{slug}] -> {sample_path.relative_to(REPO_ROOT)}")
         print(f"{'=' * 72}")
@@ -343,11 +378,13 @@ def run_all(provider_name: str, model: str | None, output_root: Path) -> list[Ca
                     )
                 )
 
-    print(f"\n{'=' * 72}")
-    print("LIVE TEST [diff_and_append] -> temporary git repo")
-    print(f"{'=' * 72}")
-    results.append(run_diff_and_append_live_case(provider_name, model, output_root))
+    if not only_slugs or "diff_and_append" in only_slugs:
+        print(f"\n{'=' * 72}")
+        print("LIVE TEST [diff_and_append] -> temporary git repo")
+        print(f"{'=' * 72}")
+        results.append(run_diff_and_append_live_case(provider_name, model, output_root))
 
+    results.sort(key=lambda r: r.category_id)
     report_path = output_root / "report.json"
     report_path.write_text(
         json.dumps([asdict(r) for r in results], indent=2),
@@ -358,7 +395,7 @@ def run_all(provider_name: str, model: str | None, output_root: Path) -> list[Ca
 
 def print_summary(results: list[CategoryRunResult]) -> None:
     print("\n" + "=" * 110)
-    print("LIVE 11-CATEGORY VERIFICATION SUMMARY")
+    print(f"LIVE {len(results)}-CATEGORY VERIFICATION SUMMARY")
     print("=" * 110)
     header = (
         f"{'#':>2} | {'Status':<6} | {'Pass/Fail':<9} | {'Heal':>4} | "
@@ -387,9 +424,17 @@ def main() -> int:
         default="/tmp/v2_live_11",
         help="Directory for generated test files and report.json",
     )
+    parser.add_argument(
+        "--only",
+        default=None,
+        help="Optional comma-separated list of sample slugs to run (e.g. payment_worker,etl_pipeline)",
+    )
     args = parser.parse_args()
 
-    results = run_all(args.provider, args.model, Path(args.output))
+    only_slugs = (
+        {s.strip() for s in args.only.split(",") if s.strip()} if args.only else None
+    )
+    results = run_all(args.provider, args.model, Path(args.output), only_slugs=only_slugs)
     print_summary(results)
     return 0 if all(r.status == "PASS" for r in results) else 1
 
