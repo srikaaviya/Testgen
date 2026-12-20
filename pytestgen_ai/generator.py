@@ -15,6 +15,8 @@ from pytestgen_ai.sanitizer import assemble_test_file, strip_code_fences
 
 DEFAULT_BATCH_TOKENS = 1200
 DEFAULT_MAX_FUNCTIONS_PER_BATCH = 5
+# TODO(max token for claude): Increase AnthropicProvider.max_tokens (currently 4096) and/or handle
+# stop_reason == "max_tokens" truncation for 5-function batches during Claude usage / web deploy.
 
 # 100% static universal rules placed at the very start of every system prompt so
 # OpenAI, Groq, Gemini, and Anthropic/Claude maximize automatic & explicit prefix caching.
@@ -445,6 +447,11 @@ async def generate_all_tests(
         max_functions_per_batch=max_functions_per_batch,
     )
 
+    # TODO(perf/cost): Consider "Warm-First" batching when len(batches) > 1:
+    # await batches[0] first to populate the provider's KV prompt cache, then run
+    # batches[1:] via asyncio.gather. Trades ~1-2s extra total wall-clock time for
+    # guaranteed cache hits on batches 2..5 (especially valuable on Claude where
+    # cache writes cost 1.25x and cache reads cost 0.10x).
     test_blocks = await asyncio.gather(
         *[
             generate_batch_tests(
