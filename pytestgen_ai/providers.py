@@ -11,6 +11,8 @@ DEFAULT_MODELS = {
     "groq": "openai/gpt-oss-120b",
     "gemini": "gemini-2.5-flash",
     "openai": "gpt-4o-mini",
+    "claude": "claude-sonnet-4-5",
+    "anthropic": "claude-sonnet-4-5",
     "ollama": "qwen2.5-coder:7b",
 }
 
@@ -86,7 +88,7 @@ class GroqProvider(BaseLLMProvider):
             key = self._api_key or os.getenv("GROQ_API_KEY")
             if not key:
                 raise RuntimeError(
-                    "GROQ_API_KEY is not set. Export GROQ_API_KEY or pass --provider ollama/gemini/openai."
+                    "GROQ_API_KEY is not set. Export GROQ_API_KEY or pass --provider claude/gemini/openai/ollama."
                 )
             from groq import AsyncGroq
 
@@ -210,6 +212,71 @@ class OpenAIProvider(BaseLLMProvider):
         return await self._call_with_retry(_run)
 
 
+class AnthropicProvider(BaseLLMProvider):
+    """Claude (Anthropic) provider via httpx with ephemeral prompt caching on system context."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = DEFAULT_MODELS["claude"],
+        temperature: float = 0.2,
+        max_tokens: int = 4096,
+        max_concurrency: int = 5,
+    ) -> None:
+        super().__init__(max_concurrency=max_concurrency)
+        self._api_key = api_key
+        self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+
+    def _resolve_key(self) -> str:
+        load_dotenv()
+        key = self._api_key or os.getenv("ANTHROPIC_API_KEY")
+        if not key:
+            raise RuntimeError(
+                "ANTHROPIC_API_KEY is not set. Export ANTHROPIC_API_KEY to use Claude."
+            )
+        return key
+
+    async def complete(self, prompt: str, system: str = "") -> str:
+        api_key = self._resolve_key()
+        payload: dict = {
+            "model": self.model,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+        if system:
+            # Explicit Anthropic prompt caching on the static + file-context system prefix
+            payload["system"] = [
+                {
+                    "type": "text",
+                    "text": system,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+
+        async def _run() -> str:
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={
+                        "x-api-key": api_key,
+                        "anthropic-version": "2023-06-01",
+                        "content-type": "application/json",
+                    },
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                blocks = data.get("content") or []
+                return "".join(
+                    b.get("text", "") for b in blocks if b.get("type") == "text"
+                ).strip()
+
+        return await self._call_with_retry(_run)
+
+
 class OllamaProvider(BaseLLMProvider):
     """Local Ollama provider for private, zero-cost test generation."""
 
@@ -277,11 +344,17 @@ def create_provider(
             model=resolved_model or DEFAULT_MODELS["openai"],
             max_concurrency=max_concurrency,
         )
+    if name in {"claude", "anthropic"}:
+        return AnthropicProvider(
+            api_key=api_key,
+            model=resolved_model or DEFAULT_MODELS["claude"],
+            max_concurrency=max_concurrency,
+        )
     if name == "ollama":
         return OllamaProvider(
             model=resolved_model or DEFAULT_MODELS["ollama"],
             max_concurrency=min(max_concurrency, 2),
         )
     raise ValueError(
-        f"Unknown provider '{provider_name}'. Supported: groq, gemini, openai, ollama."
+        f"Unknown provider '{provider_name}'. Supported: groq, claude, anthropic, gemini, openai, ollama."
     )

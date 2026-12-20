@@ -12,7 +12,8 @@ your code → AST & framework analysis → LLM (parallel) → AST sanitize → p
 - **Branch coverage + coverage-guided pass (`--branch-cov`)** — runs `pytest --cov-branch`, parses missing lines and branches, and generates targeted tests for uncovered branches.
 - **Production Python support** — understands `async def`, `@staticmethod`, `@classmethod`, `@property`, `@dataclass`, Pydantic `BaseModel`, FastAPI (`TestClient`), Flask, `httpx`/`requests`, `datetime`, env vars, and nested packages (`src/app/service.py`).
 - **Incremental & diff-aware (`--append`, `--diff`)** — appends new tests without overwriting hand-written tests, and targets only functions changed in `git diff`.
-- **Multi-provider LLMs (`--provider`)** — supports **Groq** (default), **Gemini**, **OpenAI**, and local **Ollama** (100% private, zero cost) with concurrency limiting and retry backoff.
+- **Multi-provider LLMs (`--provider`)** — supports **Groq** (default), **Claude (Anthropic)**, **Gemini**, **OpenAI**, and local **Ollama** (100% private, zero cost) with concurrency limiting and retry backoff.
+- **Token-budget batching & prompt caching** — packs small functions into token-budgeted batches (`--batch-tokens 1200`) to cut LLM calls, and orders static rules + shared module context at the prompt prefix (with explicit `cache_control` on Claude) for 50–90% cached-token savings.
 
 ## Installation
 
@@ -23,9 +24,10 @@ pip install pytestgen-ai
 Set an API key (or use local Ollama with no key):
 
 ```bash
-export GROQ_API_KEY=your_key_here       # default provider
-# export GEMINI_API_KEY=your_key_here   # --provider gemini
-# export OPENAI_API_KEY=your_key_here   # --provider openai
+export GROQ_API_KEY=your_key_here        # default provider
+# export ANTHROPIC_API_KEY=your_key_here # --provider claude
+# export GEMINI_API_KEY=your_key_here    # --provider gemini
+# export OPENAI_API_KEY=your_key_here    # --provider openai
 ```
 
 ## Usage
@@ -42,9 +44,14 @@ pytestgen-ai --folder src/ --output tests/
 # Only test functions changed in git diff and append to existing test files
 pytestgen-ai --diff --append
 
-# Use Gemini, OpenAI, or local Ollama
+# Use Claude, Gemini, OpenAI, or local Ollama
+pytestgen-ai auth.py --provider claude
 pytestgen-ai auth.py --provider gemini
 pytestgen-ai auth.py --provider ollama --model qwen2.5-coder:7b
+
+# Tune or disable token-budget batching (0 = 1 LLM call per function)
+pytestgen-ai src/app/pricing.py --batch-tokens 1200 --max-batch-size 5
+pytestgen-ai src/app/pricing.py --batch-tokens 0
 
 # Generate without running pytest verification
 pytestgen-ai auth.py --no-verify

@@ -241,3 +241,94 @@ def test_build_prompt_covers_httpx_env_time_and_staticmethod():
             module_context=ctx,
         )
         assert expected_hint in prompt
+
+
+def test_token_budget_batching_groups_small_and_isolates_large():
+    from pytestgen_ai.extractor import FunctionInfo
+    from pytestgen_ai.generator import batch_functions, estimate_tokens
+
+    small_fns = [
+        FunctionInfo(name=f"fn_{i}", args=["x"], source=f"def fn_{i}(x):\n    return x + {i}", lineno=i)
+        for i in range(6)
+    ]
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("abcd") == 1
+
+    # 6 tiny functions with max_functions_per_batch=5 -> 2 batches ([5], [1])
+    batches = batch_functions(small_fns, max_batch_tokens=1200, max_functions_per_batch=5)
+    assert [len(b) for b in batches] == [5, 1]
+
+    # Disabled batching (max_batch_tokens=0) -> 6 batches of 1
+    unbatched = batch_functions(small_fns, max_batch_tokens=0)
+    assert [len(b) for b in unbatched] == [1, 1, 1, 1, 1, 1]
+
+    # Huge function exceeds budget -> gets its own dedicated batch
+    huge = FunctionInfo(name="huge", args=[], source="x = 1\n" * 600, lineno=10)
+    mixed = [small_fns[0], huge, small_fns[1]]
+    mixed_batches = batch_functions(mixed, max_batch_tokens=300, max_functions_per_batch=5)
+    assert [[f.name for f in b] for b in mixed_batches] == [["fn_0"], ["huge"], ["fn_1"]]
+
+
+@pytest.mark.asyncio
+async def test_prompt_prefix_caching_is_identical_across_batches_and_repairs(tmp_path: Path):
+    src = tmp_path / "ops.py"
+    src.write_text(
+        "TAX = 0.1\n\n"
+        "def f1(x: int) -> int:\n    return x + 1\n\n"
+        "def f2(x: int) -> int:\n    return x + 2\n\n"
+        "def f3(x: int) -> int:\n    return x + 3\n",
+        encoding="utf-8",
+    )
+    ctx = extract_module_context(str(src))
+    profile = analyze_file(str(src))
+
+    recorded_systems: list[str] = []
+    recorded_users: list[str] = []
+
+    class RecordingProvider:
+        def __init__(self, replies: list[str]) -> None:
+            self.replies = list(replies)
+
+        async def complete(self, prompt: str, system: str = "") -> str:
+            recorded_systems.append(system)
+            recorded_users.append(prompt)
+            return self.replies.pop(0)
+
+    # Force 2 batches (max_functions_per_batch=2 -> [f1, f2] and [f3])
+    gen_provider = RecordingProvider(
+        [
+            "def test_f1():\n    assert f1(1) == 999\ndef test_f2():\n    assert f2(1) == 3\n",
+            "def test_f3():\n    assert f3(1) == 4\n",
+            # Self-heal repair call:
+            "def test_f1():\n    assert f1(1) == 2\n",
+        ]
+    )
+    content = await generate_all_tests(
+        functions=ctx.functions,
+        filepath=str(src),
+        provider=gen_provider,
+        profile=profile,
+        context=ctx,
+        max_functions_per_batch=2,
+    )
+    assert len(recorded_systems) == 2  # 3 functions packed into 2 batches
+
+    test_file = tmp_path / "test_ops.py"
+    suite = await verify_and_heal(
+        test_content=content,
+        source_filepath=str(src),
+        output_test_path=str(test_file),
+        provider=gen_provider,
+        context=ctx,
+        profile=profile,
+        max_retries=1,
+        enable_branch_pass=False,
+    )
+    assert suite.result.all_passed is True
+    assert len(recorded_systems) == 3  # 2 generation batches + 1 self-heal call
+    # Every single call (batch 1, batch 2, AND self-heal) shares the EXACT same system prefix!
+    assert recorded_systems[0] == recorded_systems[1] == recorded_systems[2]
+    assert "TAX = 0.1" in recorded_systems[0]
+    # Variable function source stays only in the user prompt, not the system prefix
+    assert "def f1" not in recorded_systems[0]
+    assert "def f1" in recorded_users[0]

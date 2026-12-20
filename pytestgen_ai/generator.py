@@ -13,18 +13,86 @@ from pytestgen_ai.extractor import (
 from pytestgen_ai.providers import LLMProvider, create_provider
 from pytestgen_ai.sanitizer import assemble_test_file, strip_code_fences
 
-SYSTEM_PROMPT = (
-    "You are a senior Python QA and backend engineer writing clean, idiomatic, "
-    "deterministic pytest suites for production codebases. "
-    "Return ONLY raw valid Python code — no markdown fences, no commentary."
-)
+DEFAULT_BATCH_TOKENS = 1200
+DEFAULT_MAX_FUNCTIONS_PER_BATCH = 5
+
+# 100% static universal rules placed at the very start of every system prompt so
+# OpenAI, Groq, Gemini, and Anthropic/Claude maximize automatic & explicit prefix caching.
+SYSTEM_PROMPT = """You are a senior Python QA and backend engineer writing clean, idiomatic, deterministic pytest suites for production codebases.
+
+Universal Testing Rules (always follow):
+- Return ONLY raw valid Python code — no markdown fences, no commentary or explanations.
+- Use pytest only (no unittest.TestCase).
+- Use Python 3.12+ syntax only.
+- Cover: happy path, boundary/edge cases, both True and False branches of conditionals, and explicitly raised exceptions.
+- Name tests `test_<scenario>_<function_name>`.
+- Do NOT repeat imports of the module under test (they are already provided in the file header).
+- Use `@pytest.mark.parametrize` when testing 3+ similar input variations instead of copy-pasting identical tests.
+- Extract shared setup into `@pytest.fixture` when reused across multiple tests.
+- Always use `with pytest.raises(SpecificException, match=...):` for exception tests — NEVER use `try: ... assert False except:`.
+- Only assert exceptions that the function (or a called validator like Pydantic) genuinely raises.
+- Never use `repr()` to compare objects — assert concrete attributes or values.
+- Keep tests 100% deterministic — never hit real networks, real databases, or real files outside `tmp_path`.
+- Do NOT redefine classes from the source module inside tests.
+- For `async def` functions, write `@pytest.mark.asyncio` and `async def test_...` using `await` (unless testing a FastAPI route via synchronous `TestClient`).
+- For mocking builtins (`open`, `print`), use `'builtins.open'` — never patch `range`, `len`, or `isinstance`.
+- Never chain `.return_value` onto `monkeypatch.setattr(...)` (it returns None).
+- When raising an exception from a mock, use `MagicMock(side_effect=SomeError('msg'))` or a helper `def _raise(*a, **kw): raise SomeError('msg')` — NEVER return an Exception instance from a lambda."""
+
+
+def estimate_tokens(text: str) -> int:
+    """Fast deterministic token estimator (~4 chars per token, zero tokenizer dependency)."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
+
+
+def batch_functions(
+    functions: list[FunctionInfo],
+    max_batch_tokens: int = DEFAULT_BATCH_TOKENS,
+    max_functions_per_batch: int = DEFAULT_MAX_FUNCTIONS_PER_BATCH,
+) -> list[list[FunctionInfo]]:
+    """Group functions into token-budgeted batches to cut LLM calls and repeated context tokens.
+
+    - Small functions are packed together up to ``max_batch_tokens`` and ``max_functions_per_batch``.
+    - Large functions exceeding ``max_batch_tokens`` automatically get their own dedicated batch.
+    - Pass ``max_functions_per_batch=1`` or ``max_batch_tokens<=0`` to disable batching (1 per call).
+    """
+    if not functions:
+        return []
+    if max_batch_tokens <= 0 or max_functions_per_batch <= 1:
+        return [[fn] for fn in functions]
+
+    batches: list[list[FunctionInfo]] = []
+    current_batch: list[FunctionInfo] = []
+    current_tokens = 0
+
+    for fn in functions:
+        # Source tokens + small overhead for function metadata header
+        fn_tokens = estimate_tokens(fn.source) + 40
+        exceeds_budget = current_batch and (
+            current_tokens + fn_tokens > max_batch_tokens
+            or len(current_batch) >= max_functions_per_batch
+        )
+        if exceeds_budget:
+            batches.append(current_batch)
+            current_batch = []
+            current_tokens = 0
+
+        current_batch.append(fn)
+        current_tokens += fn_tokens
+
+    if current_batch:
+        batches.append(current_batch)
+
+    return batches
 
 
 def _format_class_hints(classes: dict[str, ClassContext]) -> str:
     if not classes:
         return ""
 
-    parts = ["\nClasses defined in this module and their exact structure:"]
+    parts = ["Classes defined in this module and their exact structure:"]
     for cls in classes.values():
         tags = []
         if cls.is_dataclass:
@@ -39,8 +107,10 @@ def _format_class_hints(classes: dict[str, ClassContext]) -> str:
         if cls.fields:
             parts.append("  Fields:\n" + "\n".join(f"    {f}" for f in cls.fields))
         if cls.init_source:
-            parts.append("  __init__:\n" + "\n".join(f"    {ln}" for ln in cls.init_source.splitlines()))
-    parts.append("\nUse ONLY these exact attribute and field names — never guess.")
+            parts.append(
+                "  __init__:\n" + "\n".join(f"    {ln}" for ln in cls.init_source.splitlines())
+            )
+    parts.append("Use ONLY these exact attribute and field names — never guess.")
     return "\n".join(parts)
 
 
@@ -56,7 +126,7 @@ def _format_function_context(fn: FunctionInfo, module_context: ModuleContext | N
         if cls and (cls.init_source or cls.fields):
             return (
                 f"Method on `{fn.class_name}`. Instantiate `{fn.class_name}(...)` with the exact "
-                f"required arguments/dependencies shown in the class structure below (use MagicMock for injected dependencies)."
+                f"required arguments/dependencies shown in the module context (use MagicMock for injected dependencies)."
             )
         return f"Method on `{fn.class_name}`. Instantiate `{fn.class_name}()` before calling `{fn.name}`."
 
@@ -74,6 +144,119 @@ def _format_function_context(fn: FunctionInfo, module_context: ModuleContext | N
     return "Standalone function — call it directly without instantiating any class."
 
 
+def build_cacheable_system_prompt(
+    module_name: str,
+    profile: FileProfile | None = None,
+    module_context: ModuleContext | None = None,
+    class_inits: dict[str, str] | None = None,
+) -> str:
+    """Build a cache-ordered system prompt: [1. Universal Rules] -> [2. Static File Context].
+
+    Keeping this prefix identical across every batch, self-heal retry, and branch-coverage
+    pass enables 50-90% input token savings via provider prompt caching.
+    """
+    sections = [SYSTEM_PROMPT]
+
+    file_rules: list[str] = [
+        f"Target module under test: `{module_name}`.",
+        f"For mocking attributes defined in this module, use `monkeypatch.setattr('{module_name}.<name>', ...)` (2-arg form).",
+    ]
+
+    if profile:
+        if profile.primary_type == "fastapi":
+            app_var = (module_context.app_variable if module_context else None) or "app"
+            file_rules.append(
+                f"FastAPI detected: use `TestClient({app_var})` from `fastapi.testclient` and "
+                f"`{app_var}.dependency_overrides` for injected dependencies (clear overrides after each test)."
+            )
+        elif profile.primary_type == "flask":
+            app_var = (module_context.app_variable if module_context else None) or "app"
+            file_rules.append(f"Flask detected: use `{app_var}.test_client()` to test routes.")
+        if "httpx" in profile.frameworks:
+            file_rules.append(
+                "HTTP client (`httpx`) detected: mock HTTP calls cleanly with `respx` (if available) or `monkeypatch`, "
+                "covering 200 OK, 4xx/5xx errors, and timeouts without making real network calls."
+            )
+        elif "requests" in profile.frameworks:
+            file_rules.append(
+                "HTTP client (`requests`) detected: mock `requests.*` with `monkeypatch` covering 200 OK, HTTP errors, and timeouts."
+            )
+        if profile.uses_time:
+            file_rules.append(
+                "Time/date usage detected: make assertions deterministic using `monkeypatch` or `freezegun.freeze_time`."
+            )
+        if profile.uses_env:
+            file_rules.append(
+                "Environment variables detected: use `monkeypatch.setenv` / `monkeypatch.delenv` instead of patching `os.getenv`."
+            )
+        if profile.uses_filesystem:
+            file_rules.append("Filesystem access detected: use pytest's built-in `tmp_path` fixture.")
+
+    context_parts = [
+        f"Module Context for `{module_name}`:",
+        "\n".join(f"- {rule}" for rule in file_rules),
+    ]
+
+    if module_context and module_context.classes:
+        context_parts.append(_format_class_hints(module_context.classes))
+    elif class_inits:
+        inits_text = "\n".join(f"\nClass `{name}`:\n{src}" for name, src in class_inits.items())
+        context_parts.append(f"Classes available in this file and their `__init__`:{inits_text}")
+
+    if module_context:
+        if module_context.constants:
+            context_parts.append(
+                "Module constants:\n" + "\n".join(f"  {c}" for c in module_context.constants)
+            )
+        if module_context.exceptions:
+            context_parts.append(
+                f"Custom exceptions defined in module: {', '.join(module_context.exceptions)}"
+            )
+
+    sections.append("\n\n".join(context_parts))
+    return "\n\n---\n\n".join(sections)
+
+
+def _format_function_block(fn: FunctionInfo, module_context: ModuleContext | None) -> str:
+    class_context = _format_function_context(fn, module_context)
+    call_hints = []
+    if fn.external_calls:
+        call_hints.append(f"External/dependency calls: {', '.join(fn.external_calls)}")
+    if fn.internal_calls:
+        call_hints.append(f"Same-module helper calls: {', '.join(fn.internal_calls)}")
+    mock_context = "; ".join(call_hints) if call_hints else "No external calls — no mocking needed."
+    async_hint = "Yes (`async def` — use `@pytest.mark.asyncio` + `await` unless calling via synchronous `TestClient`)" if fn.is_async else "No"
+
+    return (
+        f"### Function `{fn.name}`\n"
+        f"Context: {class_context}\n"
+        f"Async: {async_hint}\n"
+        f"Dependencies: {mock_context}\n"
+        f"Source:\n{fn.source}"
+    )
+
+
+def build_batch_prompt(
+    functions: list[FunctionInfo],
+    module_name: str,
+    module_context: ModuleContext | None = None,
+) -> str:
+    """Build the variable user-prompt suffix for a token-budgeted batch of 1+ functions."""
+    fn_names = ", ".join(f"`{fn.name}`" for fn in functions)
+    blocks = "\n\n".join(_format_function_block(fn, module_context) for fn in functions)
+
+    if len(functions) == 1:
+        lead = f"Generate comprehensive pytest unit tests for `{functions[0].name}` from `{module_name}`."
+    else:
+        lead = (
+            f"Generate comprehensive pytest unit tests for ALL {len(functions)} functions below "
+            f"from `{module_name}` ({fn_names}). Share fixtures where helpful and make sure every "
+            f"function has thorough normal, edge-case, branch, and exception tests."
+        )
+
+    return f"{lead}\n\n{blocks}\n"
+
+
 def build_prompt(
     fn: FunctionInfo,
     module_name: str,
@@ -82,108 +265,15 @@ def build_prompt(
     profile: FileProfile | None = None,
     module_context: ModuleContext | None = None,
 ) -> str:
-    """Build a structured, production-grade pytest generation prompt for one function."""
-    base_rules = [
-        "Use pytest only (no unittest.TestCase).",
-        "Use Python 3.12+ syntax only.",
-        "Cover: happy path, boundary/edge cases, both True and False branches of conditionals, and explicitly raised exceptions.",
-        f"Name tests `test_<scenario>_{fn.name}`.",
-        "Return ONLY raw Python code — no markdown fences, no explanations.",
-        "Do NOT add module-under-test imports (they are already provided in the header).",
-        "Use `@pytest.mark.parametrize` when testing 3+ similar input variations instead of copy-pasting identical tests.",
-        "Always use `with pytest.raises(SpecificException, match=...):` for exception tests — NEVER use `try: ... assert False except:`.",
-        "Only assert exceptions that the function (or a called validator like Pydantic) genuinely raises.",
-        "Never use `repr()` to compare objects — assert concrete attributes or values.",
-        "Keep tests 100% deterministic — never hit real networks, real databases, or real files outside `tmp_path`.",
-        "Do NOT redefine classes from the source module inside tests.",
-    ]
-
-    if fn.is_async:
-        base_rules.append(
-            "This function is `async def` — write `@pytest.mark.asyncio` and `async def test_...` using `await` "
-            "(unless testing a FastAPI route via synchronous `TestClient`)."
-        )
-
-    if profile:
-        if profile.primary_type == "fastapi":
-            app_var = (module_context.app_variable if module_context else None) or "app"
-            base_rules.append(
-                f"FastAPI detected: use `TestClient({app_var})` from `fastapi.testclient` and "
-                f"`{app_var}.dependency_overrides` for injected dependencies (remember to clear overrides after test)."
-            )
-        elif profile.primary_type == "flask":
-            app_var = (module_context.app_variable if module_context else None) or "app"
-            base_rules.append(f"Flask detected: use `{app_var}.test_client()` to test routes.")
-        if "httpx" in profile.frameworks:
-            base_rules.append(
-                "HTTP client (`httpx`) detected: mock HTTP calls cleanly with `respx` (if available) or `monkeypatch`, "
-                "covering 200 OK, 4xx/5xx errors, and timeouts without making real network calls."
-            )
-        elif "requests" in profile.frameworks:
-            base_rules.append(
-                "HTTP client (`requests`) detected: mock `requests.*` with `monkeypatch` covering 200 OK, HTTP errors, and timeouts."
-            )
-        if profile.uses_time:
-            base_rules.append(
-                "Time/date usage detected: make assertions deterministic using `monkeypatch` or `freezegun.freeze_time`."
-            )
-        if profile.uses_env:
-            base_rules.append(
-                "Environment variables detected: use `monkeypatch.setenv` / `monkeypatch.delenv` instead of patching `os.getenv`."
-            )
-        if profile.uses_filesystem:
-            base_rules.append("Filesystem access detected: use pytest's built-in `tmp_path` fixture.")
-
-    if fn.external_calls or fn.internal_calls:
-        base_rules.extend(
-            [
-                f"For mocking attributes defined in the source module, use `monkeypatch.setattr('{module_name}.<name>', ...)` (2-arg form).",
-                "For mocking builtins (`open`, `print`), use `'builtins.open'` — never patch `range`, `len`, or `isinstance`.",
-                "Never chain `.return_value` onto `monkeypatch.setattr(...)` (it returns None).",
-                "When raising an exception from a mock, use `MagicMock(side_effect=SomeError('msg'))` or a helper `def _raise(*a, **kw): raise SomeError('msg')` — NEVER return an Exception instance from a lambda.",
-            ]
-        )
-
-    class_context = _format_function_context(fn, module_context)
-
-    call_hints = []
-    if fn.external_calls:
-        call_hints.append(f"External/dependency calls: {', '.join(fn.external_calls)}")
-    if fn.internal_calls:
-        call_hints.append(f"Same-module helper calls: {', '.join(fn.internal_calls)}")
-    mock_context = "; ".join(call_hints) if call_hints else "No external calls — no mocking needed."
-
-    if module_context and module_context.classes:
-        shape_hint = _format_class_hints(module_context.classes)
-    elif class_inits:
-        shape_hint = "\nClasses available in this file and their `__init__`:\n" + "\n".join(
-            f"\nClass `{name}`:\n{src}" for name, src in class_inits.items()
-        )
-    else:
-        shape_hint = ""
-
-    extra_context = ""
-    if module_context:
-        if module_context.constants:
-            extra_context += "\nModule constants:\n" + "\n".join(
-                f"  {c}" for c in module_context.constants
-            )
-        if module_context.exceptions:
-            extra_context += f"\nCustom exceptions defined in module: {', '.join(module_context.exceptions)}"
-
-    rules_block = "\n".join(f"- {r}" for r in base_rules)
-
-    return f"""Generate pytest unit tests for the following Python function from module `{module_name}`.
-
-Context: {class_context}
-Dependencies: {mock_context}{shape_hint}{extra_context}
-
-Rules:
-{rules_block}
-
-Function to test:
-{fn.source}
-"""
+    """Backwards-compatible single-function prompt combining the cacheable prefix and function suffix."""
+    prefix = build_cacheable_system_prompt(
+        module_name=module_name,
+        profile=profile,
+        module_context=module_context,
+        class_inits=class_inits,
+    )
+    suffix = build_batch_prompt([fn], module_name=module_name, module_context=module_context)
+    return f"{prefix}\n\n---\n\n{suffix}"
 
 
 def build_repair_prompt(
@@ -222,7 +312,10 @@ def build_branch_coverage_prompt(
 ) -> str:
     """Prompt targeting specific uncovered lines and branches reported by pytest-cov."""
     branch_desc = (
-        ", ".join(f"line {src} -> {'exit' if dst < 0 else f'line {dst}'}" for src, dst in missing_branches)
+        ", ".join(
+            f"line {src} -> {'exit' if dst < 0 else f'line {dst}'}"
+            for src, dst in missing_branches
+        )
         if missing_branches
         else "none"
     )
@@ -258,10 +351,8 @@ def build_test_header(context: ModuleContext, profile: FileProfile) -> list[str]
     if profile.primary_type == "fastapi":
         imports.append("from fastapi.testclient import TestClient")
 
-    # Include safe top-level imports from source file
     imports.extend(context.source_imports)
 
-    # Import standalone functions, non-private classes, exceptions, and app variable
     export_names: list[str] = []
     for fn in context.functions:
         if fn.class_name is None and fn.name not in export_names:
@@ -288,15 +379,26 @@ async def generate_test(
     module_context: ModuleContext | None = None,
 ) -> str:
     llm = provider or create_provider("groq")
-    prompt = build_prompt(
-        fn=fn,
+    system_prompt = build_cacheable_system_prompt(
         module_name=module_name,
-        file_type=file_type,
-        class_inits=class_inits,
         profile=profile,
         module_context=module_context,
+        class_inits=class_inits,
     )
-    raw = await llm.complete(prompt, system=SYSTEM_PROMPT)
+    user_prompt = build_batch_prompt([fn], module_name=module_name, module_context=module_context)
+    raw = await llm.complete(user_prompt, system=system_prompt)
+    return strip_code_fences(raw)
+
+
+async def generate_batch_tests(
+    batch: list[FunctionInfo],
+    module_name: str,
+    system_prompt: str,
+    provider: LLMProvider,
+    module_context: ModuleContext | None = None,
+) -> str:
+    user_prompt = build_batch_prompt(batch, module_name=module_name, module_context=module_context)
+    raw = await provider.complete(user_prompt, system=system_prompt)
     return strip_code_fences(raw)
 
 
@@ -308,15 +410,16 @@ async def generate_all_tests(
     module_name_override: str | None = None,
     profile: FileProfile | None = None,
     context: ModuleContext | None = None,
+    max_batch_tokens: int = DEFAULT_BATCH_TOKENS,
+    max_functions_per_batch: int = DEFAULT_MAX_FUNCTIONS_PER_BATCH,
 ) -> str:
-    """Generate and sanitize a complete pytest test file for ``functions``."""
+    """Generate and sanitize a complete pytest test file using token-budget batching & prompt caching."""
     llm = provider or create_provider("groq")
     resolved_profile = profile or analyze_file(filepath)
     resolved_context = context or extract_module_context(
         filepath, module_name_override=module_name_override
     )
 
-    # Override functions list if caller filtered them (e.g. --diff mode)
     target_context = ModuleContext(
         filepath=resolved_context.filepath,
         module_name=module_name_override or resolved_context.module_name,
@@ -330,18 +433,28 @@ async def generate_all_tests(
     )
 
     header_imports = build_test_header(target_context, resolved_profile)
+    # Cache-ordered system prompt shared across every batch for this file
+    system_prompt = build_cacheable_system_prompt(
+        module_name=target_context.module_name,
+        profile=resolved_profile,
+        module_context=target_context,
+    )
+    batches = batch_functions(
+        functions,
+        max_batch_tokens=max_batch_tokens,
+        max_functions_per_batch=max_functions_per_batch,
+    )
 
     test_blocks = await asyncio.gather(
         *[
-            generate_test(
-                fn=fn,
+            generate_batch_tests(
+                batch=batch,
                 module_name=target_context.module_name,
-                file_type=resolved_profile.primary_type,
+                system_prompt=system_prompt,
                 provider=llm,
-                profile=resolved_profile,
                 module_context=target_context,
             )
-            for fn in functions
+            for batch in batches
         ]
     )
 

@@ -4,10 +4,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pytestgen_ai.coverage_run import TestFailure, VerificationResult, run_pytest_with_coverage
+from pytestgen_ai.detector import FileProfile, analyze_file
 from pytestgen_ai.extractor import ModuleContext, extract_module_context
 from pytestgen_ai.generator import (
-    SYSTEM_PROMPT,
     build_branch_coverage_prompt,
+    build_cacheable_system_prompt,
     build_repair_prompt,
     number_source_lines,
 )
@@ -45,6 +46,7 @@ async def verify_and_heal(
     output_test_path: str,
     provider: LLMProvider,
     context: ModuleContext | None = None,
+    profile: FileProfile | None = None,
     max_retries: int = 2,
     enable_branch_pass: bool = True,
     branch_target: float = 90.0,
@@ -52,6 +54,14 @@ async def verify_and_heal(
 ) -> VerifiedSuite:
     """Execute generated tests, self-heal test bugs (up to max_retries), and target missed branches."""
     ctx = context or extract_module_context(source_filepath)
+    resolved_profile = profile or analyze_file(source_filepath)
+    # Reuse the exact same cacheable system prompt prefix from generation so repairs & branch
+    # passes hit the provider's prompt cache!
+    system_prompt = build_cacheable_system_prompt(
+        module_name=ctx.module_name,
+        profile=resolved_profile,
+        module_context=ctx,
+    )
     source_code = Path(source_filepath).read_text(encoding="utf-8")
     test_path = Path(output_test_path)
 
@@ -69,7 +79,7 @@ async def verify_and_heal(
             current_tests=current_content,
             failure_summaries=f"- Syntax validation failed: {syntax_err}",
         )
-        repaired_raw = await provider.complete(repair_prompt, system=SYSTEM_PROMPT)
+        repaired_raw = await provider.complete(repair_prompt, system=system_prompt)
         candidate = strip_code_fences(repaired_raw)
         if candidate:
             # If the full replacement parses cleanly, adopt it
@@ -101,7 +111,7 @@ async def verify_and_heal(
             current_tests=current_content,
             failure_summaries=_format_failures_for_prompt(test_bugs),
         )
-        repaired_raw = await provider.complete(repair_prompt, system=SYSTEM_PROMPT)
+        repaired_raw = await provider.complete(repair_prompt, system=system_prompt)
         candidate = replace_functions_in_test_file(current_content, repaired_raw)
 
         cand_valid, _ = validate_syntax(candidate)
@@ -148,7 +158,7 @@ async def verify_and_heal(
             missing_lines=result.coverage.missing_lines,
             missing_branches=result.coverage.missing_branches,
         )
-        extra_raw = await provider.complete(cov_prompt, system=SYSTEM_PROMPT)
+        extra_raw = await provider.complete(cov_prompt, system=system_prompt)
         expanded = merge_tests(current_content, extra_raw)
 
         exp_valid, _ = validate_syntax(expanded)

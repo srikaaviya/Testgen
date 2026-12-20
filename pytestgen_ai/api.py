@@ -65,7 +65,7 @@ async def generate(
     file: Annotated[UploadFile, File(...)],
     verify: Annotated[bool, Query(description="Run pytest + branch coverage + self-healing")] = False,
     branch_cov: Annotated[bool, Query(description="Enable branch coverage during verification")] = True,
-    provider: Annotated[str, Query(description="LLM provider: groq, gemini, openai, ollama")] = "groq",
+    provider: Annotated[str, Query(description="LLM provider: groq, claude, gemini, openai, ollama")] = "groq",
     model: Annotated[str | None, Query(description="Optional model override")] = None,
     x_llm_api_key: Annotated[str | None, Header(alias="X-LLM-API-Key")] = None,
 ) -> GenerateResponse:
@@ -128,6 +128,7 @@ async def generate(
                 output_test_path=str(test_path),
                 provider=llm,
                 context=context,
+                profile=profile,
                 enable_branch_pass=branch_cov,
             )
             test_content = suite.test_content

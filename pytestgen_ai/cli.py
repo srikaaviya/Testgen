@@ -8,7 +8,12 @@ import typer
 from pytestgen_ai.detector import analyze_file
 from pytestgen_ai.diff_utils import filter_functions_by_changed_lines, get_git_changed_lines
 from pytestgen_ai.extractor import FunctionInfo, extract_module_context
-from pytestgen_ai.generator import generate_all_tests
+from pytestgen_ai.generator import (
+    DEFAULT_BATCH_TOKENS,
+    DEFAULT_MAX_FUNCTIONS_PER_BATCH,
+    batch_functions,
+    generate_all_tests,
+)
 from pytestgen_ai.providers import LLMProvider, create_provider
 from pytestgen_ai.verifier import VerifiedSuite, verify_and_heal
 from pytestgen_ai.writer import resolve_test_output_path, write_tests
@@ -92,7 +97,7 @@ def main(
         "groq",
         "--provider",
         "-p",
-        help="LLM provider: groq, gemini, openai, ollama",
+        help="LLM provider: groq, claude, gemini, openai, ollama",
     ),
     model: str | None = typer.Option(
         None,
@@ -106,6 +111,19 @@ def main(
         min=0,
         max=5,
         help="Maximum self-healing retry attempts for failing tests",
+    ),
+    batch_tokens: int = typer.Option(
+        DEFAULT_BATCH_TOKENS,
+        "--batch-tokens",
+        min=0,
+        help="Token budget per LLM batch (0 disables batching, 1 call per function)",
+    ),
+    max_batch_size: int = typer.Option(
+        DEFAULT_MAX_FUNCTIONS_PER_BATCH,
+        "--max-batch-size",
+        min=1,
+        max=15,
+        help="Maximum functions packed into a single LLM batch",
     ),
 ) -> None:
     if not file and not folder and not diff:
@@ -153,6 +171,8 @@ def main(
             provider=llm,
             changed_lines=changed_lines,
             max_retries=max_retries,
+            batch_tokens=batch_tokens,
+            max_batch_size=max_batch_size,
         )
 
 
@@ -165,6 +185,8 @@ def run_for_file(
     provider: LLMProvider | None = None,
     changed_lines: set[int] | None = None,
     max_retries: int = 2,
+    batch_tokens: int = DEFAULT_BATCH_TOKENS,
+    max_batch_size: int = DEFAULT_MAX_FUNCTIONS_PER_BATCH,
 ) -> VerifiedSuite | None:
     typer.echo(f"Processing: {filepath}")
 
@@ -189,7 +211,15 @@ def run_for_file(
         typer.echo("  No public functions found.")
         return None
 
-    typer.echo(f"  Found {len(fns)} function(s): {[f.name for f in fns]}")
+    planned_batches = batch_functions(
+        fns,
+        max_batch_tokens=batch_tokens,
+        max_functions_per_batch=max_batch_size,
+    )
+    typer.echo(
+        f"  Found {len(fns)} function(s): {[f.name for f in fns]} "
+        f"({len(planned_batches)} LLM batch(es))"
+    )
 
     llm = provider or create_provider("groq")
 
@@ -201,6 +231,8 @@ def run_for_file(
             provider=llm,
             profile=profile,
             context=context,
+            max_batch_tokens=batch_tokens,
+            max_functions_per_batch=max_batch_size,
         )
 
         output_path = write_tests(filepath, test_content, output_dir, append=append)
@@ -217,6 +249,7 @@ def run_for_file(
             output_test_path=str(final_path),
             provider=llm,
             context=context,
+            profile=profile,
             max_retries=max_retries,
             enable_branch_pass=branch_cov,
         )

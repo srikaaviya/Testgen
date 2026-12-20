@@ -1,6 +1,7 @@
 import pytest
 
 from pytestgen_ai.providers import (
+    AnthropicProvider,
     GeminiProvider,
     GroqProvider,
     OllamaProvider,
@@ -132,3 +133,46 @@ async def test_gemini_openai_ollama_providers_and_429_retry(respx_mock):
     )
     ollama = OllamaProvider()
     assert await ollama.complete("prompt", system="sys") == "def test_ol(): assert True"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_claude_provider_sends_ephemeral_prompt_cache(respx_mock, monkeypatch, tmp_path):
+    import json
+
+    import httpx
+
+    assert isinstance(create_provider("claude"), AnthropicProvider)
+    assert isinstance(create_provider("anthropic"), AnthropicProvider)
+
+    captured_payloads: list[dict] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        assert request.headers["x-api-key"] == "sk-ant-test"
+        assert request.headers["anthropic-version"] == "2023-06-01"
+        return httpx.Response(
+            200,
+            json={"content": [{"type": "text", "text": "def test_claude(): assert True"}]},
+        )
+
+    respx_mock.post("https://api.anthropic.com/v1/messages").mock(side_effect=_handler)
+
+    claude = AnthropicProvider(api_key="sk-ant-test")
+    result = await claude.complete("user prompt", system="shared static prefix")
+    assert result == "def test_claude(): assert True"
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["system"] == [
+        {
+            "type": "text",
+            "text": "shared static prefix",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+
+    # Missing key raises lazily only on call
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr("pytestgen_ai.providers.load_dotenv", lambda *a, **kw: False)
+    missing = AnthropicProvider(api_key=None)
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        await missing.complete("hi")
