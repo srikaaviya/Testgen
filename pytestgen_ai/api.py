@@ -23,6 +23,9 @@ app = FastAPI(
     version="0.2.0",
 )
 
+# TODO(load-testing): Add a locustfile.py suite to load-test /generate and the upcoming
+# Web Playground SSE streaming endpoint (50-100 concurrent users, p50/p95 latency & RPS).
+
 
 class CaughtBugItem(BaseModel):
     test_name: str

@@ -46,6 +46,9 @@ app = typer.Typer(
     help="Auto-generate, verify, and self-heal pytest suites with branch coverage."
 )
 
+# TODO(locust-gen): Optional future `--mode locust` flag to auto-generate a locustfile.py
+# load-test scaffold from extracted FastAPI/Flask routes and Pydantic payloads.
+
 
 def is_candidate_source_file(path: Path) -> bool:
     """Return True if ``path`` is a source Python file that should receive generated tests."""
