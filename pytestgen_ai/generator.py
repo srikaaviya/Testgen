@@ -29,6 +29,7 @@ Universal Testing Rules (always follow):
 - Cover: happy path, boundary/edge cases, both True and False branches of conditionals, and explicitly raised exceptions.
 - Name tests `test_<scenario>_<function_name>`.
 - Do NOT repeat imports of the module under test (they are already provided in the file header).
+- Call imported functions and classes directly by name (e.g. `func(...)`, `MyClass(...)`), NOT `<module>.func(...)`, unless the module itself is imported.
 - Use `@pytest.mark.parametrize` when testing 3+ similar input variations instead of copy-pasting identical tests.
 - Extract shared setup into `@pytest.fixture` when reused across multiple tests.
 - Always use `with pytest.raises(SpecificException, match=...):` for exception tests — NEVER use `try: ... assert False except:`.
@@ -366,6 +367,8 @@ def build_test_header(context: ModuleContext, profile: FileProfile) -> list[str]
         export_names.append(context.app_variable)
 
     if export_names:
+        if "." not in context.module_name:
+            imports.append(f"import {context.module_name}")
         imports.append(f"from {context.module_name} import {', '.join(export_names)}")
 
     return imports

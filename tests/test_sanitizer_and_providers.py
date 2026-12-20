@@ -176,3 +176,17 @@ async def test_anthropic_claude_provider_sends_ephemeral_prompt_cache(respx_mock
     missing = AnthropicProvider(api_key=None)
     with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
         await missing.complete("hi")
+
+
+def test_replace_functions_applies_import_only_repair():
+    from pytestgen_ai.sanitizer import replace_functions_in_test_file
+
+    existing = (
+        "import pytest\n"
+        "from rate_limiter import allow\n\n\n"
+        "def test_it():\n"
+        "    assert rate_limiter.allow('c1') is True\n"
+    )
+    repaired = replace_functions_in_test_file(existing, "import rate_limiter\n")
+    assert "import rate_limiter" in repaired
+    assert "def test_it():" in repaired

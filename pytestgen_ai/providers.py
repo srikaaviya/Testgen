@@ -96,6 +96,13 @@ class GroqProvider(BaseLLMProvider):
             self._client_loop = loop
         return self._client
 
+    async def aclose(self) -> None:
+        if self._client is not None:
+            client = self._client
+            self._client = None
+            self._client_loop = None
+            await client.close()
+
     async def complete(self, prompt: str, system: str = "") -> str:
         messages = []
         if system:

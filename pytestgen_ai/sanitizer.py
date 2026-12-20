@@ -167,7 +167,7 @@ def replace_functions_in_test_file(
             end = node.end_lineno or node.lineno
             replacements[node.name] = "\n".join(rep_lines[start:end])
 
-    if not replacements:
+    if not replacements and not rep_imports:
         return existing_code
 
     exist_lines = existing_code.splitlines()

@@ -224,35 +224,40 @@ def run_for_file(
     llm = provider or create_provider("groq")
 
     async def _execute_pipeline() -> VerifiedSuite | None:
-        test_content = await generate_all_tests(
-            functions=fns,
-            filepath=filepath,
-            file_type=profile.primary_type,
-            provider=llm,
-            profile=profile,
-            context=context,
-            max_batch_tokens=batch_tokens,
-            max_functions_per_batch=max_batch_size,
-        )
+        try:
+            test_content = await generate_all_tests(
+                functions=fns,
+                filepath=filepath,
+                file_type=profile.primary_type,
+                provider=llm,
+                profile=profile,
+                context=context,
+                max_batch_tokens=batch_tokens,
+                max_functions_per_batch=max_batch_size,
+            )
 
-        output_path = write_tests(filepath, test_content, output_dir, append=append)
-        typer.echo(f"  Tests written to: {output_path}")
+            output_path = write_tests(filepath, test_content, output_dir, append=append)
+            typer.echo(f"  Tests written to: {output_path}")
 
-        if not verify:
-            return None
+            if not verify:
+                return None
 
-        typer.echo("  Verifying with pytest & branch coverage...")
-        final_path = resolve_test_output_path(filepath, output_dir)
-        return await verify_and_heal(
-            test_content=final_path.read_text(encoding="utf-8"),
-            source_filepath=filepath,
-            output_test_path=str(final_path),
-            provider=llm,
-            context=context,
-            profile=profile,
-            max_retries=max_retries,
-            enable_branch_pass=branch_cov,
-        )
+            typer.echo("  Verifying with pytest & branch coverage...")
+            final_path = resolve_test_output_path(filepath, output_dir)
+            return await verify_and_heal(
+                test_content=final_path.read_text(encoding="utf-8"),
+                source_filepath=filepath,
+                output_test_path=str(final_path),
+                provider=llm,
+                context=context,
+                profile=profile,
+                max_retries=max_retries,
+                enable_branch_pass=branch_cov,
+            )
+        finally:
+            aclose = getattr(llm, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
     suite = asyncio.run(_execute_pipeline())
     if suite is None:

@@ -136,9 +136,8 @@ async def verify_and_heal(
             current_content = candidate
             result = new_result
         else:
-            # Roll back if repair regressed the suite
+            # Roll back if repair regressed the suite, but allow remaining retries to try again
             test_path.write_text(current_content, encoding="utf-8")
-            break
 
     # Coverage-guided branch pass (max 1 extra pass)
     if (
