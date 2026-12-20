@@ -17,7 +17,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from pytestgen_ai.cli import run_for_file
-from pytestgen_ai.coverage_run import run_pytest_with_coverage
 from pytestgen_ai.diff_utils import filter_functions_by_changed_lines, get_git_changed_lines
 from pytestgen_ai.providers import create_provider
 from pytestgen_ai.writer import resolve_test_output_path
@@ -204,29 +203,25 @@ def run_diff_and_append_live_case(
                 )
             ]
 
-            final_verify = run_pytest_with_coverage(
-                test_filepath=str(test_file),
-                source_filepath=str(resolved_src),
-                module_name="discounts",
-                sys_path_root=str(repo),
-            )
             elapsed = round(time.perf_counter() - start, 2)
+            v = suite.result if suite is not None else None
             ok = (
                 suite is not None
-                and final_verify.all_passed
+                and v is not None
+                and v.all_passed
                 and preserved
                 and has_new_tests
                 and filtered_names == ["tiered_discount"]
             )
-            cov = final_verify.coverage
+            cov = v.coverage if v else None
             return CategoryRunResult(
                 category_id=11,
                 category_name="PR Diff (--diff) & Incremental Merge (--append)",
                 target_file="tmp_repo/discounts.py",
                 status="PASS" if ok else "FAIL",
-                passed=final_verify.passed,
-                failed=final_verify.failed,
-                errors=final_verify.errors,
+                passed=v.passed if v else 0,
+                failed=v.failed if v else 0,
+                errors=v.errors if v else 0,
                 retries_used=suite.retries_used if suite else 0,
                 line_coverage=cov.line_percent if cov else 0.0,
                 branch_coverage=cov.branch_percent if cov else 0.0,
