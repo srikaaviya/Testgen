@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>pytestgen-ai — Web Playground</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
+</head>
+<body>
+  <!-- Top navigation & controls -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">⚡</span>
+      <div>
+        <h1>pytestgen-ai</h1>
+        <p class="subtitle">Auto-generate, verify &amp; self-heal pytest suites</p>
+      </div>
+    </div>
+
+    <div class="controls">
+      <label class="control-group">
+        <span>Provider</span>
+        <select id="provider-select">
+          <option value="groq" selected>Groq</option>
+          <option value="gemini">Gemini</option>
+          <option value="claude">Claude</option>
+          <option value="openai">OpenAI</option>
+          <option value="ollama">Ollama (Local)</option>
+        </select>
+      </label>
+
+      <label
+        class="control-group key-group"
+        title="Sent via X-LLM-API-Key header for that request only — never saved or logged. Unlocks unlimited runs!"
+      >
+        <span>API Key <small>(BYOK · unlimited)</small></span>
+        <input
+          id="api-key-input"
+          type="password"
+          placeholder="Optional — unlocks unlimited runs"
+          autocomplete="off"
+        />
+      </label>
+
+      <span
+        id="quota-badge"
+        class="mode-badge quota-ok"
+        title="Free daily quota per IP. Paste your own API key for unlimited runs."
+      >Checking quota...</span>
+    </div>
+  </header>
+
+  <!-- Quick-pick sample chips + file upload -->
+  <section class="samples-bar">
+    <span class="samples-label">Try a sample:</span>
+    <div id="samples-list" class="samples-list">
+      <span class="muted">Loading samples...</span>
+    </div>
+
+    <label class="upload-btn" for="file-upload">
+      Upload <code>.py</code>
+      <input id="file-upload" type="file" accept=".py" hidden />
+    </label>
+  </section>
+
+  <!-- Main split-pane workspace -->
+  <main class="workspace">
+    <!-- Left pane: Python source input -->
+    <section class="pane">
+      <div class="pane-header">
+        <div class="filename-row">
+          <span class="dot dot-blue"></span>
+          <input id="filename-input" type="text" value="pricing_service.py" aria-label="Python filename" />
+          <span id="line-count" class="muted">0 lines</span>
+        </div>
+
+        <div class="options-row">
+          <label class="checkbox-label">
+            <input id="verify-checkbox" type="checkbox" checked />
+            Verify &amp; Self-Heal
+          </label>
+          <label class="checkbox-label">
+            <input id="branch-checkbox" type="checkbox" checked />
+            Branch Coverage
+          </label>
+        </div>
+      </div>
+
+      <p id="sample-description" class="sample-desc"></p>
+
+      <div class="editor-wrap">
+        <pre id="source-highlight-wrap" class="editor-highlight" aria-hidden="true"><code id="source-highlight"></code></pre>
+        <textarea
+          id="source-editor"
+          class="code-editor"
+          spellcheck="false"
+          autocomplete="off"
+          autocorrect="off"
+          autocapitalize="off"
+          placeholder="Paste your Python code here or click a sample above..."
+        ></textarea>
+      </div>
+
+      <div class="pane-footer">
+        <span id="status-text" class="status-text">Ready — click Generate Tests to run.</span>
+        <button id="generate-btn" class="primary-btn" type="button">
+          Generate Tests
+        </button>
+      </div>
+    </section>
+
+    <!-- Right pane: Generated pytest suite & metrics -->
+    <section class="pane">
+      <div class="pane-header">
+        <div class="filename-row">
+          <span class="dot dot-green"></span>
+          <strong id="output-filename">test_pricing_service.py</strong>
+          <span id="file-type-badge" class="pill hidden"></span>
+        </div>
+
+        <div class="action-buttons">
+          <button id="copy-btn" class="secondary-btn" type="button" disabled>Copy</button>
+          <button id="download-btn" class="secondary-btn" type="button" disabled>Download .py</button>
+        </div>
+      </div>
+
+      <!-- Live 5-step SSE progress tracker -->
+      <div id="stepper-panel" class="stepper-panel hidden">
+        <ol id="progress-stepper" class="stepper">
+          <li class="step" data-step="ast_parsed">
+            <span class="step-dot">1</span>
+            <span>Parse AST</span>
+          </li>
+          <li class="step" data-step="generating">
+            <span class="step-dot">2</span>
+            <span>Generate</span>
+          </li>
+          <li class="step" data-step="verifying">
+            <span class="step-dot">3</span>
+            <span>Verify</span>
+          </li>
+          <li class="step" data-step="self_healing">
+            <span class="step-dot">4</span>
+            <span>Self-Heal</span>
+          </li>
+          <li class="step" data-step="complete">
+            <span class="step-dot">5</span>
+            <span>Done</span>
+          </li>
+        </ol>
+        <p id="stepper-detail" class="stepper-detail"></p>
+      </div>
+
+      <!-- Error banner (hidden unless something fails) -->
+      <div id="error-banner" class="alert alert-error hidden"></div>
+
+      <!-- Metrics cards (shown once generation succeeds) -->
+      <div id="metrics-bar" class="metrics-bar hidden">
+        <div class="metric-card">
+          <span class="metric-label">Tests</span>
+          <strong id="metric-tests">—</strong>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Line Coverage</span>
+          <strong id="metric-line-cov">—</strong>
+          <div class="progress-track"><div id="bar-line-cov" class="progress-fill"></div></div>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Branch Coverage</span>
+          <strong id="metric-branch-cov">—</strong>
+          <div class="progress-track"><div id="bar-branch-cov" class="progress-fill"></div></div>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Self-Heal Retries</span>
+          <strong id="metric-retries">0</strong>
+        </div>
+      </div>
+
+      <!-- Caught Source Bugs alert (shown only when real bugs in user code are found) -->
+      <div id="bugs-panel" class="alert alert-warning hidden">
+        <strong>Possible Source Bugs Caught</strong>
+        <p class="bugs-hint">pytestgen-ai kept these failing tests instead of hiding potential bugs in your source code:</p>
+        <ul id="bugs-list"></ul>
+      </div>
+
+      <!-- Generated test output -->
+      <div class="output-wrap">
+        <div id="empty-state" class="empty-state">
+          <div class="empty-icon">🧪</div>
+          <p>Your generated <code>test_*.py</code> suite will appear here.</p>
+          <p class="muted">Pick a sample on the left and click <strong>Generate Tests</strong>.</p>
+        </div>
+        <pre id="output-code-wrap" class="code-output hidden"><code id="output-code"></code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="playground-footer">
+    <span>Prefer running locally?</span>
+    <a
+      class="pypi-link"
+      href="https://pypi.org/project/pytestgen-ai/"
+      target="_blank"
+      rel="noopener noreferrer"
+    >Click Here</a>
+    <code class="pip-snippet">pip install pytestgen-ai</code>
+  </footer>
+
+  <script src="/static/app.js?v=2"></script>
+</body>
+</html>

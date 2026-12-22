@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from pytestgen_ai.coverage_run import TestFailure, VerificationResult, run_pytest_with_coverage
 from pytestgen_ai.detector import FileProfile, analyze_file
@@ -13,6 +17,7 @@ from pytestgen_ai.generator import (
     number_source_lines,
 )
 from pytestgen_ai.providers import LLMProvider
+from pytestgen_ai.sandbox import check_code_safety
 from pytestgen_ai.sanitizer import (
     replace_functions_in_test_file,
     strip_code_fences,
@@ -28,6 +33,22 @@ class VerifiedSuite:
     retries_used: int = 0
     branch_pass_used: bool = False
     caught_bugs: list[TestFailure] = field(default_factory=list)
+
+
+ProgressCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+
+
+async def _emit(
+    on_progress: ProgressCallback | None,
+    stage: str,
+    data: dict[str, Any],
+) -> None:
+    """Safely invoke an optional sync or async progress callback."""
+    if on_progress is None:
+        return
+    maybe_awaitable = on_progress(stage, data)
+    if inspect.isawaitable(maybe_awaitable):
+        await maybe_awaitable
 
 
 def _format_failures_for_prompt(failures: list[TestFailure]) -> str:
@@ -51,6 +72,8 @@ async def verify_and_heal(
     enable_branch_pass: bool = True,
     branch_target: float = 90.0,
     timeout: int = 30,
+    on_progress: ProgressCallback | None = None,
+    sandboxed: bool = False,
 ) -> VerifiedSuite:
     """Execute generated tests, self-heal test bugs (up to max_retries), and target missed branches."""
     ctx = context or extract_module_context(source_filepath)
@@ -73,6 +96,16 @@ async def verify_and_heal(
     is_valid, syntax_err = validate_syntax(current_content)
     while not is_valid and retries_used < max_retries:
         retries_used += 1
+        await _emit(
+            on_progress,
+            "self_healing",
+            {
+                "retry": retries_used,
+                "max_retries": max_retries,
+                "reason": "syntax_error",
+                "message": f"Repairing syntax error (retry {retries_used}/{max_retries})...",
+            },
+        )
         repair_prompt = build_repair_prompt(
             module_name=ctx.module_name,
             source_code=source_code,
@@ -88,14 +121,54 @@ async def verify_and_heal(
                 current_content = candidate.rstrip() + "\n"
         is_valid, syntax_err = validate_syntax(current_content)
 
+    def _is_allowed_in_sandbox(code: str) -> tuple[bool, list[str]]:
+        if not sandboxed:
+            return True, []
+        try:
+            report = check_code_safety(code)
+            return report.is_safe, report.violations
+        except SyntaxError:
+            return False, ["Syntax error in generated tests"]
+
+    safe_initial, violations_initial = _is_allowed_in_sandbox(current_content)
+    if not safe_initial:
+        return VerifiedSuite(
+            test_content=current_content,
+            result=VerificationResult(
+                errors=1,
+                returncode=1,
+                failures=[
+                    TestFailure(
+                        test_name="sandbox_policy",
+                        error_type="SandboxViolationError",
+                        message="; ".join(violations_initial[:5]),
+                        traceback="",
+                        classification="test_bug",
+                    )
+                ],
+            ),
+            retries_used=retries_used,
+            branch_pass_used=False,
+        )
+
+    await _emit(
+        on_progress,
+        "verifying",
+        {
+            "attempt": 1,
+            "message": "Running pytest & branch coverage...",
+        },
+    )
     test_path.write_text(current_content, encoding="utf-8")
-    result = run_pytest_with_coverage(
+    result = await asyncio.to_thread(
+        run_pytest_with_coverage,
         test_filepath=str(test_path),
         source_filepath=source_filepath,
         branch=enable_branch_pass,
         timeout=timeout,
         module_name_override=ctx.module_name,
         sys_path_root=ctx.sys_path_root,
+        sandboxed=sandboxed,
     )
 
     # Self-healing retry loop: repair ONLY test_bug failures, never silence possible_source_bug
@@ -105,6 +178,19 @@ async def verify_and_heal(
             break
 
         retries_used += 1
+        await _emit(
+            on_progress,
+            "self_healing",
+            {
+                "retry": retries_used,
+                "max_retries": max_retries,
+                "test_bugs": len(test_bugs),
+                "message": (
+                    f"Self-healing retry {retries_used}/{max_retries} "
+                    f"(fixing {len(test_bugs)} test bug(s))..."
+                ),
+            },
+        )
         repair_prompt = build_repair_prompt(
             module_name=ctx.module_name,
             source_code=source_code,
@@ -115,17 +201,20 @@ async def verify_and_heal(
         candidate = replace_functions_in_test_file(current_content, repaired_raw)
 
         cand_valid, _ = validate_syntax(candidate)
-        if not cand_valid or candidate == current_content:
+        cand_safe, _ = _is_allowed_in_sandbox(candidate)
+        if not cand_valid or not cand_safe or candidate == current_content:
             break
 
         test_path.write_text(candidate, encoding="utf-8")
-        new_result = run_pytest_with_coverage(
+        new_result = await asyncio.to_thread(
+            run_pytest_with_coverage,
             test_filepath=str(test_path),
             source_filepath=source_filepath,
             branch=enable_branch_pass,
             timeout=timeout,
             module_name_override=ctx.module_name,
             sys_path_root=ctx.sys_path_root,
+            sandboxed=sandboxed,
         )
 
         old_bug_count = len(test_bugs)
@@ -150,6 +239,20 @@ async def verify_and_heal(
         and (result.coverage.missing_lines or result.coverage.missing_branches)
     ):
         branch_pass_used = True
+        await _emit(
+            on_progress,
+            "branch_pass",
+            {
+                "line_coverage": result.coverage.line_percent,
+                "branch_coverage": result.coverage.branch_percent,
+                "missing_lines": len(result.coverage.missing_lines),
+                "missing_branches": len(result.coverage.missing_branches),
+                "message": (
+                    f"Running branch-coverage pass "
+                    f"(currently {result.coverage.branch_percent}% branch)..."
+                ),
+            },
+        )
         cov_prompt = build_branch_coverage_prompt(
             module_name=ctx.module_name,
             source_code_numbered=number_source_lines(source_filepath),
@@ -161,15 +264,18 @@ async def verify_and_heal(
         expanded = merge_tests(current_content, extra_raw)
 
         exp_valid, _ = validate_syntax(expanded)
-        if exp_valid and expanded != current_content:
+        exp_safe, _ = _is_allowed_in_sandbox(expanded)
+        if exp_valid and exp_safe and expanded != current_content:
             test_path.write_text(expanded, encoding="utf-8")
-            exp_result = run_pytest_with_coverage(
+            exp_result = await asyncio.to_thread(
+                run_pytest_with_coverage,
                 test_filepath=str(test_path),
                 source_filepath=source_filepath,
                 branch=True,
                 timeout=timeout,
                 module_name_override=ctx.module_name,
                 sys_path_root=ctx.sys_path_root,
+                sandboxed=sandboxed,
             )
 
             old_test_bugs = len([f for f in result.failures if f.classification == "test_bug"])
@@ -187,6 +293,20 @@ async def verify_and_heal(
                 test_path.write_text(current_content, encoding="utf-8")
 
     caught_bugs = [f for f in result.failures if f.classification == "possible_source_bug"]
+    await _emit(
+        on_progress,
+        "verified",
+        {
+            "passed": result.passed,
+            "failed": result.failed,
+            "line_coverage": result.coverage.line_percent if result.coverage else None,
+            "branch_coverage": result.coverage.branch_percent if result.coverage else None,
+            "retries_used": retries_used,
+            "branch_pass_used": branch_pass_used,
+            "caught_bugs": len(caught_bugs),
+            "message": f"Verified: {result.passed} passed, {result.failed} failed.",
+        },
+    )
     return VerifiedSuite(
         test_content=current_content,
         result=result,

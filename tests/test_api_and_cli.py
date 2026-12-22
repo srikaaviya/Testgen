@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -26,6 +27,112 @@ def test_api_health():
     resp = client.get("/health")
     assert resp.status_code == 200
     assert resp.json()["status"] == "ok"
+
+
+def test_api_serves_web_ui_and_samples():
+    client = TestClient(api_module.app)
+
+    index_resp = client.get("/")
+    assert index_resp.status_code == 200
+    assert "pytestgen-ai" in index_resp.text
+
+    js_resp = client.get("/static/app.js")
+    assert js_resp.status_code == 200
+    assert "/api/samples" in js_resp.text
+
+    samples_resp = client.get("/api/samples")
+    assert samples_resp.status_code == 200
+    samples = samples_resp.json()["samples"]
+    assert len(samples) == 5
+    assert samples[0]["filename"] == "pricing_service.py"
+    assert "class PricingService" in samples[0]["code"]
+
+
+def _parse_sse_events(raw_text: str) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    for block in raw_text.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].strip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def test_api_playground_stream_emits_sse_events_in_order(monkeypatch):
+    class SequenceProvider:
+        def __init__(self, replies: list[str]) -> None:
+            self.replies = list(replies)
+
+        async def complete(self, prompt: str, system: str = "") -> str:
+            return self.replies.pop(0)
+
+    provider = SequenceProvider(
+        [
+            # First reply has a wrong assertion to trigger self_healing!
+            (
+                "def test_double_pos():\n    assert double(4) == 999\n\n"
+                "def test_double_zero():\n    assert double(0) == 0\n"
+            ),
+            # Second reply repairs test_double_pos
+            "def test_double_pos():\n    assert double(4) == 8\n",
+        ]
+    )
+    monkeypatch.setattr(api_module, "get_llm_provider", lambda **kwargs: provider)
+
+    client = TestClient(api_module.app)
+    resp = client.post(
+        "/api/playground/stream",
+        json={
+            "filename": "calculator.py",
+            "code": (
+                "def double(x: int) -> int:\n"
+                "    if x == 0:\n"
+                "        return 0\n"
+                "    return x * 2\n"
+            ),
+            "provider": "groq",
+            "verify": True,
+            "branch_cov": True,
+        },
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+
+    events = _parse_sse_events(resp.text)
+    status_stages = [data["stage"] for name, data in events if name == "status"]
+    assert status_stages == ["ast_parsed", "generating", "verifying", "self_healing", "verified"]
+
+    complete_events = [data for name, data in events if name == "complete"]
+    assert len(complete_events) == 1
+    result = complete_events[0]
+    assert result["filename"] == "test_calculator.py"
+    assert result["passed"] == 2
+    assert result["failed"] == 0
+    assert result["retries_used"] == 1
+    assert result["line_coverage"] == 100.0
+    assert result["branch_coverage"] == 100.0
+
+
+def test_api_playground_stream_emits_error_event_for_syntax_error(monkeypatch):
+    monkeypatch.setattr(api_module, "get_llm_provider", lambda **kwargs: StubProvider(""))
+    client = TestClient(api_module.app)
+    resp = client.post(
+        "/api/playground/stream",
+        json={"filename": "bad.py", "code": "def broken(:\n    pass\n", "verify": False},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse_events(resp.text)
+    assert len(events) == 1
+    assert events[0][0] == "error"
+    assert "syntax" in events[0][1]["message"].lower()
 
 
 def test_api_generate_preserves_real_module_name_and_supports_requests_and_verify(monkeypatch):

@@ -11,6 +11,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from pytestgen_ai.extractor import resolve_module_path
+from pytestgen_ai.sandbox import (
+    SANDBOX_MAX_TIMEOUT,
+    build_sandbox_env,
+    make_resource_limiter,
+)
 
 TEST_BUG_ERRORS = {
     "SyntaxError",
@@ -251,27 +256,49 @@ def run_pytest_with_coverage(
     timeout: int = 30,
     module_name_override: str | None = None,
     sys_path_root: str | None = None,
+    sandboxed: bool = False,
 ) -> VerificationResult:
-    """Run pytest + pytest-cov (with branch coverage) and return structured metrics."""
+    """Run pytest + pytest-cov (with branch coverage) and return structured metrics.
+
+    When ``sandboxed=True``, runs pytest with a scrubbed allowlisted environment
+    (no host API keys), POSIX CPU/file ``rlimit`` caps, isolated temp cwd, and a
+    hard 25s timeout cap.
+    """
     resolved_module, resolved_root = resolve_module_path(source_filepath)
     module_name = module_name_override or resolved_module
     root_dir = sys_path_root or resolved_root
     source_parent = str(Path(source_filepath).resolve().parent)
 
-    env = os.environ.copy()
-    existing_py_path = env.get("PYTHONPATH", "")
+    effective_timeout = min(timeout, SANDBOX_MAX_TIMEOUT) if sandboxed else timeout
+
     py_paths = [root_dir]
     if source_parent not in py_paths:
         py_paths.append(source_parent)
-    if existing_py_path:
-        py_paths.append(existing_py_path)
-    env["PYTHONPATH"] = os.pathsep.join(py_paths)
 
     with tempfile.TemporaryDirectory(prefix="pytestgen_cov_") as tmpdir:
         tmp = Path(tmpdir)
         cov_json = tmp / "cov.json"
         junit_xml = tmp / "junit.xml"
-        env["COVERAGE_FILE"] = str(tmp / ".coverage")
+        cov_data_file = tmp / ".coverage"
+
+        if sandboxed:
+            env = build_sandbox_env(
+                py_paths=py_paths,
+                coverage_file=cov_data_file,
+                temp_home=tmp,
+            )
+            preexec_fn = make_resource_limiter(cpu_seconds=max(1, min(effective_timeout, 20)))
+            run_cwd: str | None = str(tmp)
+        else:
+            env = os.environ.copy()
+            existing_py_path = env.get("PYTHONPATH", "")
+            full_py_paths = list(py_paths)
+            if existing_py_path:
+                full_py_paths.append(existing_py_path)
+            env["PYTHONPATH"] = os.pathsep.join(full_py_paths)
+            env["COVERAGE_FILE"] = str(cov_data_file)
+            preexec_fn = None
+            run_cwd = None
 
         cmd = [
             sys.executable,
@@ -295,10 +322,22 @@ def run_pytest_with_coverage(
                 capture_output=True,
                 text=True,
                 env=env,
-                timeout=timeout,
+                timeout=effective_timeout,
+                cwd=run_cwd,
+                preexec_fn=preexec_fn,
             )
         except subprocess.TimeoutExpired as exc:
-            out = (exc.stdout or "") + (exc.stderr or "")
+            stdout_str = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
+            stderr_str = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
+            out = stdout_str + stderr_str
             return VerificationResult(
                 passed=0,
                 failed=0,
@@ -307,7 +346,7 @@ def run_pytest_with_coverage(
                     TestFailure(
                         test_name="pytest_execution",
                         error_type="TimeoutExpired",
-                        message=f"Test run exceeded {timeout}s timeout",
+                        message=f"Test run exceeded {effective_timeout}s timeout",
                         traceback=str(out)[-1000:],
                         classification="test_bug",
                     )

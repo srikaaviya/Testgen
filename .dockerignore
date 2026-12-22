@@ -1,0 +1,35 @@
+# Secrets & local environments (never send to Docker build context)
+.env
+.env.*
+.venv/
+venv/
+
+# Git, IDE, and OS metadata
+.git/
+.gitignore
+.github/
+.idea/
+.vscode/
+.DS_Store
+
+# Build artifacts & test/dev caches
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+
+# Tests, scripts, and non-runtime docs/samples
+tests/
+scripts/
+Notes.txt
+testgen_doc.md
+samples/*
+!samples/prod
+!samples/prod/**
+
+# Keep Python bytecode excluded everywhere (including inside samples/prod)
+**/__pycache__/
+**/*.py[cod]
