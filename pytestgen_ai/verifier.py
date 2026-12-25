@@ -18,6 +18,7 @@ from pytestgen_ai.generator import (
 )
 from pytestgen_ai.providers import LLMProvider
 from pytestgen_ai.sandbox import check_code_safety
+from pytestgen_ai.sandbox_client import get_sandbox_runner_url, run_pytest_in_remote_sandbox
 from pytestgen_ai.sanitizer import (
     replace_functions_in_test_file,
     strip_code_fences,
@@ -74,6 +75,7 @@ async def verify_and_heal(
     timeout: int = 30,
     on_progress: ProgressCallback | None = None,
     sandboxed: bool = False,
+    sandbox_runner_url: str | None = None,
 ) -> VerifiedSuite:
     """Execute generated tests, self-heal test bugs (up to max_retries), and target missed branches."""
     ctx = context or extract_module_context(source_filepath)
@@ -87,6 +89,34 @@ async def verify_and_heal(
     )
     source_code = Path(source_filepath).read_text(encoding="utf-8")
     test_path = Path(output_test_path)
+    resolved_runner_url = (
+        (sandbox_runner_url.strip().rstrip("/") if sandbox_runner_url else get_sandbox_runner_url())
+        if sandboxed
+        else None
+    )
+
+    async def _execute_tests(candidate_code: str, branch: bool) -> VerificationResult:
+        if resolved_runner_url:
+            return await run_pytest_in_remote_sandbox(
+                runner_url=resolved_runner_url,
+                source_code=source_code,
+                test_code=candidate_code,
+                source_filename=Path(source_filepath).name,
+                test_filename=test_path.name,
+                branch=branch,
+                timeout=timeout,
+            )
+        test_path.write_text(candidate_code, encoding="utf-8")
+        return await asyncio.to_thread(
+            run_pytest_with_coverage,
+            test_filepath=str(test_path),
+            source_filepath=source_filepath,
+            branch=branch,
+            timeout=timeout,
+            module_name_override=ctx.module_name,
+            sys_path_root=ctx.sys_path_root,
+            sandboxed=sandboxed,
+        )
 
     current_content = test_content
     retries_used = 0
@@ -159,17 +189,7 @@ async def verify_and_heal(
             "message": "Running pytest & branch coverage...",
         },
     )
-    test_path.write_text(current_content, encoding="utf-8")
-    result = await asyncio.to_thread(
-        run_pytest_with_coverage,
-        test_filepath=str(test_path),
-        source_filepath=source_filepath,
-        branch=enable_branch_pass,
-        timeout=timeout,
-        module_name_override=ctx.module_name,
-        sys_path_root=ctx.sys_path_root,
-        sandboxed=sandboxed,
-    )
+    result = await _execute_tests(current_content, branch=enable_branch_pass)
 
     # Self-healing retry loop: repair ONLY test_bug failures, never silence possible_source_bug
     while retries_used < max_retries:
@@ -205,17 +225,7 @@ async def verify_and_heal(
         if not cand_valid or not cand_safe or candidate == current_content:
             break
 
-        test_path.write_text(candidate, encoding="utf-8")
-        new_result = await asyncio.to_thread(
-            run_pytest_with_coverage,
-            test_filepath=str(test_path),
-            source_filepath=source_filepath,
-            branch=enable_branch_pass,
-            timeout=timeout,
-            module_name_override=ctx.module_name,
-            sys_path_root=ctx.sys_path_root,
-            sandboxed=sandboxed,
-        )
+        new_result = await _execute_tests(candidate, branch=enable_branch_pass)
 
         old_bug_count = len(test_bugs)
         new_bug_count = len([f for f in new_result.failures if f.classification == "test_bug"])
@@ -224,7 +234,7 @@ async def verify_and_heal(
         ):
             current_content = candidate
             result = new_result
-        else:
+        elif not resolved_runner_url:
             # Roll back if repair regressed the suite, but allow remaining retries to try again
             test_path.write_text(current_content, encoding="utf-8")
 
@@ -266,17 +276,7 @@ async def verify_and_heal(
         exp_valid, _ = validate_syntax(expanded)
         exp_safe, _ = _is_allowed_in_sandbox(expanded)
         if exp_valid and exp_safe and expanded != current_content:
-            test_path.write_text(expanded, encoding="utf-8")
-            exp_result = await asyncio.to_thread(
-                run_pytest_with_coverage,
-                test_filepath=str(test_path),
-                source_filepath=source_filepath,
-                branch=True,
-                timeout=timeout,
-                module_name_override=ctx.module_name,
-                sys_path_root=ctx.sys_path_root,
-                sandboxed=sandboxed,
-            )
+            exp_result = await _execute_tests(expanded, branch=True)
 
             old_test_bugs = len([f for f in result.failures if f.classification == "test_bug"])
             new_test_bugs = len([f for f in exp_result.failures if f.classification == "test_bug"])
@@ -289,7 +289,7 @@ async def verify_and_heal(
             if new_test_bugs <= old_test_bugs and improved:
                 current_content = expanded
                 result = exp_result
-            else:
+            elif not resolved_runner_url:
                 test_path.write_text(current_content, encoding="utf-8")
 
     caught_bugs = [f for f in result.failures if f.classification == "possible_source_bug"]

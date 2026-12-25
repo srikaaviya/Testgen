@@ -266,3 +266,49 @@ def test_cli_folder_and_no_verify_and_missing_args(tmp_path: Path, monkeypatch):
     assert res.exit_code == 0, res.output
     assert (out_dir / "test_calc.py").exists()
     assert not (out_dir / "test_test_existing.py").exists()
+
+
+def test_safe_error_message_sanitizes_internal_and_provider_errors(monkeypatch):
+    import httpx
+
+    from pytestgen_ai.ratelimit import SlidingWindowQuota
+    from pytestgen_ai.sandbox_client import SandboxRunnerError
+
+    def _http_err(status: int, url: str = "https://api.example.com?key=SECRET_KEY_123") -> httpx.HTTPStatusError:
+        req = httpx.Request("POST", url)
+        resp = httpx.Response(status, request=req)
+        return httpx.HTTPStatusError(f"Error {status} for {url}", request=req, response=resp)
+
+    assert "Authentication failed" in api_module._safe_error_message(_http_err(401))
+    assert "SECRET_KEY_123" not in api_module._safe_error_message(_http_err(403))
+    assert "rate limit" in api_module._safe_error_message(_http_err(429)).lower()
+    assert "rejected the request" in api_module._safe_error_message(_http_err(400)).lower()
+    assert "temporarily unavailable" in api_module._safe_error_message(_http_err(503)).lower()
+    assert "timed out" in api_module._safe_error_message(httpx.ReadTimeout("timeout")).lower()
+    assert "Could not reach" in api_module._safe_error_message(httpx.ConnectError("dns fail"))
+    assert "BYOK" in api_module._safe_error_message(RuntimeError("GROQ_API_KEY is not set"))
+    assert "sandbox" in api_module._safe_error_message(SandboxRunnerError("internal url")).lower()
+    assert "SECRET" not in api_module._safe_error_message(ValueError("SECRET internal dump"))
+
+    # End-to-end SSE stream test: provider 401 never leaks raw URL/key to the browser
+    class FailingProvider:
+        async def complete(self, prompt: str, system: str = "") -> str:
+            raise _http_err(401, "https://generativelanguage.googleapis.com?key=LEAK_ME")
+
+    monkeypatch.setattr(api_module, "get_llm_provider", lambda **kwargs: FailingProvider())
+    monkeypatch.setattr(
+        api_module,
+        "playground_quota",
+        SlidingWindowQuota(max_requests=5, window_seconds=3600.0),
+    )
+    client = TestClient(api_module.app)
+    resp = client.post(
+        "/api/playground/stream",
+        json={"filename": "ok.py", "code": "def ok() -> int:\n    return 1\n", "verify": False},
+    )
+    assert resp.status_code == 200
+    events = _parse_sse_events(resp.text)
+    error_events = [data for name, data in events if name == "error"]
+    assert len(error_events) == 1
+    assert error_events[0]["message"] == "Authentication failed — please check your API key."
+    assert "LEAK_ME" not in resp.text

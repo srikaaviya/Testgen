@@ -137,12 +137,17 @@ class SlidingWindowQuota:
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract the visitor's IP, respecting reverse-proxy forwarding headers."""
+    """Extract the visitor's IP using the proxy-appended right-most X-Forwarded-For entry.
+
+    On Google Cloud Run (and standard reverse proxies), the load balancer appends the
+    real client IP to the end of ``X-Forwarded-For``. Taking the last non-empty entry
+    prevents callers from spoofing earlier values to bypass per-IP rate limits.
+    """
     forwarded_for = request.headers.get("x-forwarded-for")
     if forwarded_for:
-        first_ip = forwarded_for.split(",")[0].strip()
-        if first_ip:
-            return first_ip
+        parts = [part.strip() for part in forwarded_for.split(",") if part.strip()]
+        if parts:
+            return parts[-1]
 
     real_ip = request.headers.get("x-real-ip")
     if real_ip and real_ip.strip():

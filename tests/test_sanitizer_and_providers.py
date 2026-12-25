@@ -98,18 +98,24 @@ async def test_groq_provider_raises_clear_error_only_when_called(monkeypatch, tm
 async def test_gemini_openai_ollama_providers_and_429_retry(respx_mock):
     import httpx
 
-    # Gemini with 1 transient 429 then 200 OK
+    # Gemini with 1 transient 429 then 200 OK — API key must be sent in header, never URL query
+    gemini_calls = 0
+
+    def _gemini_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal gemini_calls
+        gemini_calls += 1
+        assert request.headers["x-goog-api-key"] == "test-key"
+        assert "key" not in request.url.params
+        if gemini_calls == 1:
+            return httpx.Response(429, json={"error": "rate limited"})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "def test_g(): assert True"}]}}]},
+        )
+
     gemini_route = respx_mock.post(
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
-    ).mock(
-        side_effect=[
-            httpx.Response(429, json={"error": "rate limited"}),
-            httpx.Response(
-                200,
-                json={"candidates": [{"content": {"parts": [{"text": "def test_g(): assert True"}]}}]},
-            ),
-        ]
-    )
+    ).mock(side_effect=_gemini_handler)
     gemini = GeminiProvider(api_key="test-key")
     assert await gemini.complete("prompt", system="sys") == "def test_g(): assert True"
     assert gemini_route.call_count == 2

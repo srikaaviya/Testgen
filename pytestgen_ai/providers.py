@@ -158,7 +158,11 @@ class GeminiProvider(BaseLLMProvider):
 
         async def _run() -> str:
             async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(url, params={"key": api_key}, json=payload)
+                resp = await client.post(
+                    url,
+                    headers={"x-goog-api-key": api_key},
+                    json=payload,
+                )
                 resp.raise_for_status()
                 data = resp.json()
                 candidates = data.get("candidates") or []

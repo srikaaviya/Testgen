@@ -1,0 +1,32 @@
+# Isolated Sandbox Runner image for pytestgen-ai (Service B).
+# Runs untrusted user Python + generated pytest suites inside its own Cloud Run
+# gVisor container with ZERO LLM API keys and ZERO Secret Manager permissions.
+# Deploy with --no-allow-unauthenticated and grant roles/run.invoker ONLY to Service A.
+
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PORT=8080
+
+RUN groupadd --gid 10001 sandboxgroup \
+    && useradd --uid 10001 --gid sandboxgroup --home-dir /tmp --shell /sbin/nologin sandboxuser
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY pytestgen_ai/ ./pytestgen_ai/
+
+RUN pip install --no-cache-dir -e ".[api,prod-test]" \
+    && chmod -R a+rX /app
+
+USER sandboxuser
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8080\")}/health', timeout=3)" || exit 1
+
+CMD ["sh", "-c", "exec uvicorn pytestgen_ai.sandbox_runner:app --host 0.0.0.0 --port ${PORT:-8080} --workers 1"]

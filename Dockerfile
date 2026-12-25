@@ -1,6 +1,8 @@
-# Hardened, Cloud Run-ready image for pytestgen-ai Web Playground & API.
+# Hardened, Cloud Run-ready image for pytestgen-ai Web Playground & API (Service A).
 # Secrets (e.g., GROQ_API_KEY) must ONLY be injected at runtime via
 # Cloud Run / Secret Manager — never baked into the image.
+# Set SANDBOX_RUNNER_URL to Service B's Cloud Run URL (built from Dockerfile.runner)
+# so untrusted pytest execution runs in a separate zero-secret gVisor container.
 
 FROM python:3.12-slim
 

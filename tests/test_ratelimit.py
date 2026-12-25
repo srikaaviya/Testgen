@@ -186,3 +186,39 @@ def test_api_generate_enforces_quota_and_byok_bypass(monkeypatch):
         files={"file": ("hi.py", code, "text/x-python")},
     )
     assert byok.status_code == 200
+
+
+def test_x_forwarded_for_uses_last_ip_to_prevent_spoofing(monkeypatch):
+    stub = StubProvider("def test_ok():\n    assert ok() == 1\n")
+    monkeypatch.setattr(api_module, "get_llm_provider", lambda **kwargs: stub)
+    monkeypatch.setattr(
+        api_module,
+        "playground_quota",
+        SlidingWindowQuota(max_requests=1, window_seconds=3600.0),
+    )
+
+    client = TestClient(api_module.app)
+    payload = {"code": "def ok() -> int:\n    return 1\n", "filename": "ok.py", "verify": False}
+
+    # Attacker tries spoofing the leftmost IP while Cloud Run appends the true IP at the end
+    r1 = client.post(
+        "/api/playground/stream",
+        headers={"X-Forwarded-For": "1.1.1.1, 203.0.113.99"},
+        json=payload,
+    )
+    assert r1.status_code == 200
+
+    r2 = client.post(
+        "/api/playground/stream",
+        headers={"X-Forwarded-For": "9.9.9.9, 203.0.113.99"},
+        json=payload,
+    )
+    assert r2.status_code == 429
+
+    # Different real (right-most) client IP still has its own quota
+    r3 = client.post(
+        "/api/playground/stream",
+        headers={"X-Forwarded-For": "9.9.9.9, 198.51.100.55"},
+        json=payload,
+    )
+    assert r3.status_code == 200

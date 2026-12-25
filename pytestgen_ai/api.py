@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -20,7 +22,10 @@ from pytestgen_ai.providers import LLMProvider, create_provider
 from pytestgen_ai.ratelimit import RateLimitStatus, build_default_quota, get_client_ip
 from pytestgen_ai.samples_registry import list_samples
 from pytestgen_ai.sandbox import SandboxViolationError, assert_code_safe
+from pytestgen_ai.sandbox_client import SandboxRunnerError
 from pytestgen_ai.verifier import verify_and_heal
+
+logger = logging.getLogger(__name__)
 
 SKIP_TYPES = {"selenium"}
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_]")
@@ -78,6 +83,34 @@ def _sanitize_python_filename(raw_filename: str) -> str:
     if not stem or stem[0].isdigit():
         stem = f"module_{stem}" if stem else "uploaded_module"
     return f"{stem}.py"
+
+
+def _safe_error_message(exc: Exception) -> str:
+    """Convert internal/provider exceptions into safe, user-facing messages."""
+    if isinstance(exc, SandboxRunnerError):
+        return "Test verification sandbox is temporarily unavailable. Please try again shortly."
+
+    status = getattr(exc, "status_code", None)
+    if status is None and isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+
+    if status in (401, 403):
+        return "Authentication failed — please check your API key."
+    if status == 429:
+        return "LLM provider rate limit reached. Please wait a moment or try another provider."
+    if status == 400:
+        return "LLM provider rejected the request (check provider/model settings)."
+    if status is not None and status >= 500:
+        return "LLM provider is temporarily unavailable. Please try again shortly."
+
+    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+        return "Request to the LLM provider timed out. Please try again."
+    if isinstance(exc, httpx.RequestError):
+        return "Could not reach the LLM provider. Please try again."
+    if isinstance(exc, RuntimeError) and "API_KEY is not set" in str(exc):
+        return "No server API key is configured for this provider. Paste your own API key (BYOK) above."
+
+    return "An unexpected error occurred during generation. Please try again."
 
 
 def get_llm_provider(
@@ -163,47 +196,57 @@ async def generate(
                 detail="No public functions found in the file",
             )
 
-        test_content = await generate_all_tests(
-            functions=context.functions,
-            filepath=str(src_path),
-            file_type=profile.primary_type,
-            provider=llm,
-            profile=profile,
-            context=context,
-        )
-
-        passed = failed = None
-        line_cov = branch_pct = None
-        retries_used = 0
-        caught_bugs: list[CaughtBugItem] = []
-
-        if verify:
-            test_path = Path(tmpdir) / f"test_{safe_filename}"
-            suite = await verify_and_heal(
-                test_content=test_content,
-                source_filepath=str(src_path),
-                output_test_path=str(test_path),
+        try:
+            test_content = await generate_all_tests(
+                functions=context.functions,
+                filepath=str(src_path),
+                file_type=profile.primary_type,
                 provider=llm,
-                context=context,
                 profile=profile,
-                enable_branch_pass=branch_cov,
-                sandboxed=True,
+                context=context,
             )
-            test_content = suite.test_content
-            passed = suite.result.passed
-            failed = suite.result.failed
-            retries_used = suite.retries_used
-            if suite.result.coverage:
-                line_cov = suite.result.coverage.line_percent
-                branch_pct = suite.result.coverage.branch_percent
-            caught_bugs = [
-                CaughtBugItem(
-                    test_name=b.test_name,
-                    error_type=b.error_type,
-                    message=b.message,
+
+            passed = failed = None
+            line_cov = branch_pct = None
+            retries_used = 0
+            caught_bugs: list[CaughtBugItem] = []
+
+            if verify:
+                test_path = Path(tmpdir) / f"test_{safe_filename}"
+                suite = await verify_and_heal(
+                    test_content=test_content,
+                    source_filepath=str(src_path),
+                    output_test_path=str(test_path),
+                    provider=llm,
+                    context=context,
+                    profile=profile,
+                    enable_branch_pass=branch_cov,
+                    sandboxed=True,
                 )
-                for b in suite.caught_bugs
-            ]
+                test_content = suite.test_content
+                passed = suite.result.passed
+                failed = suite.result.failed
+                retries_used = suite.retries_used
+                if suite.result.coverage:
+                    line_cov = suite.result.coverage.line_percent
+                    branch_pct = suite.result.coverage.branch_percent
+                caught_bugs = [
+                    CaughtBugItem(
+                        test_name=b.test_name,
+                        error_type=b.error_type,
+                        message=b.message,
+                    )
+                    for b in suite.caught_bugs
+                ]
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001 — never expose raw provider/internal errors
+            logger.warning("Generate endpoint error (%s)", type(exc).__name__)
+            status = getattr(exc, "status_code", None)
+            if status is None and isinstance(exc, httpx.HTTPStatusError):
+                status = exc.response.status_code
+            http_status = status if status in {400, 401, 403, 429} else 502
+            raise HTTPException(status_code=http_status, detail=_safe_error_message(exc)) from None
 
     return GenerateResponse(
         filename=f"test_{safe_filename}",
@@ -393,8 +436,9 @@ async def playground_stream(
                     result_payload["branch_pass_used"] = branch_pass_used
                     result_payload["quota"] = quota_status.to_dict()
                     await push("complete", result_payload)
-            except Exception as exc:  # noqa: BLE001 — surface stream errors cleanly over SSE
-                await push("error", {"message": str(exc) or "Unexpected error during generation"})
+            except Exception as exc:  # noqa: BLE001 — surface sanitized stream errors cleanly over SSE
+                logger.warning("Playground stream error (%s)", type(exc).__name__)
+                await push("error", {"message": _safe_error_message(exc)})
             finally:
                 # Sentinel value signals the reader loop that the stream is finished
                 await queue.put(None)
