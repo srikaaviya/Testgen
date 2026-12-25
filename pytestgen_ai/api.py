@@ -97,8 +97,10 @@ def _enforce_quota(request: Request, x_llm_api_key: str | None) -> RateLimitStat
         raise HTTPException(
             status_code=429,
             detail=(
-                f"Daily free limit reached ({status.limit}/{status.limit} runs used). "
-                "Paste your own API key in the BYOK box for unlimited runs, or try again later."
+                "You have reached the free rate limit. Need further testing? "
+                "Install locally with 'pip install pytestgen-ai' "
+                "(https://pypi.org/project/pytestgen-ai/) or paste your own API key "
+                "(BYOK) for unlimited runs."
             ),
             headers={"Retry-After": str(status.retry_after_seconds)},
         )

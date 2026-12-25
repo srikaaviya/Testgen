@@ -35,10 +35,12 @@ def test_api_serves_web_ui_and_samples():
     index_resp = client.get("/")
     assert index_resp.status_code == 200
     assert "pytestgen-ai" in index_resp.text
+    assert "quota-badge" not in index_resp.text
 
     js_resp = client.get("/static/app.js")
     assert js_resp.status_code == 200
     assert "/api/samples" in js_resp.text
+    assert "https://pypi.org/project/pytestgen-ai/" in js_resp.text
 
     samples_resp = client.get("/api/samples")
     assert samples_resp.status_code == 200

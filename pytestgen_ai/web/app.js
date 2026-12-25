@@ -3,7 +3,6 @@
 const elements = {
   providerSelect: document.getElementById("provider-select"),
   apiKeyInput: document.getElementById("api-key-input"),
-  quotaBadge: document.getElementById("quota-badge"),
   samplesList: document.getElementById("samples-list"),
   fileUpload: document.getElementById("file-upload"),
   filenameInput: document.getElementById("filename-input"),
@@ -42,57 +41,13 @@ const STEP_ELEMENTS = Object.fromEntries(
   STEP_ORDER.map((name) => [name, document.querySelector(`.step[data-step="${name}"]`)])
 );
 
+const PYPI_URL = "https://pypi.org/project/pytestgen-ai/";
+
 let samples = [];
 let latestTestCode = "";
 let latestTestFilename = "test_module.py";
 let activeStepName = "ast_parsed";
 let currentVerifyEnabled = true;
-let lastServerQuota = null;
-
-function renderQuotaBadge(quota) {
-  if (!elements.quotaBadge) return;
-  const hasByok = Boolean(elements.apiKeyInput.value.trim());
-
-  elements.quotaBadge.classList.remove("quota-ok", "quota-low", "quota-exhausted", "quota-byok");
-
-  if (hasByok || (quota && quota.unlimited)) {
-    elements.quotaBadge.textContent = "BYOK · Unlimited";
-    elements.quotaBadge.classList.add("quota-byok");
-    return;
-  }
-
-  if (!quota) {
-    elements.quotaBadge.textContent = "Free quota ready";
-    elements.quotaBadge.classList.add("quota-ok");
-    return;
-  }
-
-  lastServerQuota = quota;
-  const remaining = quota.remaining ?? 0;
-  const limit = quota.limit ?? 5;
-  elements.quotaBadge.textContent = `${remaining} / ${limit} free runs left`;
-
-  if (remaining <= 0) {
-    elements.quotaBadge.classList.add("quota-exhausted");
-  } else if (remaining <= 2) {
-    elements.quotaBadge.classList.add("quota-low");
-  } else {
-    elements.quotaBadge.classList.add("quota-ok");
-  }
-}
-
-async function fetchQuota() {
-  try {
-    const apiKey = elements.apiKeyInput.value.trim();
-    const headers = apiKey ? { "X-LLM-API-Key": apiKey } : {};
-    const resp = await fetch("/api/quota", { headers });
-    if (!resp.ok) return;
-    const data = await resp.json();
-    renderQuotaBadge(data);
-  } catch {
-    renderQuotaBadge(lastServerQuota);
-  }
-}
 
 // --- PyCharm-Style Python Syntax Highlighter (Zero Dependencies) ---
 
@@ -188,6 +143,36 @@ function updateLineCount() {
 function showError(message) {
   elements.errorBanner.textContent = message;
   elements.errorBanner.classList.remove("hidden");
+}
+
+function showRateLimitError() {
+  const banner = elements.errorBanner;
+  banner.textContent = "";
+
+  const heading = document.createElement("strong");
+  heading.textContent = "Rate limit reached. ";
+
+  const body = document.createTextNode(
+    "Need further testing? Install locally with "
+  );
+
+  const pipCmd = document.createElement("code");
+  pipCmd.textContent = "pip install pytestgen-ai";
+
+  const spaceOpen = document.createTextNode(" (");
+
+  const link = document.createElement("a");
+  link.href = PYPI_URL;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  link.textContent = "View on PyPI ↗";
+
+  const tail = document.createTextNode(
+    ") — or paste your own API key above for unlimited runs."
+  );
+
+  banner.append(heading, body, pipCmd, spaceOpen, link, tail);
+  banner.classList.remove("hidden");
 }
 
 function clearError() {
@@ -449,7 +434,10 @@ async function generateTests() {
     // Validation or rate-limit errors (400/413/429) come back as JSON before the stream opens
     if (!resp.ok) {
       if (resp.status === 429) {
-        fetchQuota();
+        showRateLimitError();
+        markStepperError("Free rate limit reached — install pytestgen-ai via pip or use BYOK.");
+        elements.statusText.textContent = "Rate limit reached.";
+        return;
       }
       const errBody = await resp.json().catch(() => ({}));
       throw new Error(errBody.detail || `Server returned HTTP ${resp.status}`);
@@ -484,11 +472,6 @@ async function generateTests() {
         } else if (parsed.event === "complete") {
           receivedTerminalEvent = true;
           renderResult(parsed.data);
-          if (parsed.data.quota) {
-            renderQuotaBadge(parsed.data.quota);
-          } else {
-            fetchQuota();
-          }
           const doneMsg = `Done! Generated ${parsed.data.filename} (${parsed.data.function_count} target(s)).`;
           markStepperComplete(doneMsg);
           elements.statusText.textContent = doneMsg;
@@ -581,11 +564,5 @@ elements.verifyCheckbox.addEventListener("change", () => {
   elements.branchCheckbox.disabled = !elements.verifyCheckbox.checked;
 });
 
-// Update quota badge live as user types or clears a BYOK key
-elements.apiKeyInput.addEventListener("input", () => {
-  renderQuotaBadge(lastServerQuota);
-});
-
 // Initial load
 loadSamples();
-fetchQuota();

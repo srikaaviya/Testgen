@@ -134,11 +134,14 @@ def test_api_quota_endpoint_and_stream_rate_limit_with_byok_bypass(monkeypatch):
     assert r2.status_code == 200
     assert '"remaining": 0' in r2.text
 
-    # Run #3 without BYOK hits HTTP 429 with Retry-After header
+    # Run #3 without BYOK hits HTTP 429 with Retry-After header and PyPI install guidance
     r3 = client.post("/api/playground/stream", headers=ip_headers, json=payload)
     assert r3.status_code == 429
     assert int(r3.headers["Retry-After"]) >= 1
-    assert "BYOK" in r3.json()["detail"]
+    detail = r3.json()["detail"]
+    assert "pip install pytestgen-ai" in detail
+    assert "https://pypi.org/project/pytestgen-ai/" in detail
+    assert "BYOK" in detail
 
     # Run #4 WITH BYOK header succeeds immediately!
     r4 = client.post(
